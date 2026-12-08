@@ -75,6 +75,21 @@ async function pdfReady(pageNumber) {
   await page.locator(`canvas[aria-label="PDF 第 ${pageNumber} 页，共 2 页"]`).waitFor({ state: "visible", timeout: 20000 });
   await page.waitForFunction(() => document.querySelector(".pdf-canvas-stage")?.getAttribute("aria-busy") === "false" && document.querySelector("canvas")?.width > 0);
 }
+const drawer = () => page.locator(".annotations-drawer");
+const drawerToggle = () => drawer().locator(".annotations-toggle");
+const annotationCards = () => drawer().locator(".annotation-list .annotation-card");
+async function addAnnotation(body, { quote, pdfPage } = {}) {
+  await drawer().getByRole("button", { name: "新建批注", exact: true }).click();
+  const draft = drawer().getByRole("form", { name: "新建批注表单" });
+  const bodyInput = draft.getByLabel("批注正文");
+  await page.waitForFunction(() => document.activeElement?.matches(".annotation-draft textarea[name=body]"));
+  if (quote !== undefined) assert.equal(await draft.getByLabel("摘录").inputValue(), quote);
+  if (pdfPage !== undefined) assert.equal(await draft.getByLabel("PDF 页码").inputValue(), String(pdfPage));
+  await bodyInput.fill(body);
+  await draft.getByRole("button", { name: "添加批注", exact: true }).click();
+  await draft.waitFor({ state: "hidden" });
+  assert.equal(await annotationCards().first().getByLabel("批注正文").inputValue(), body);
+}
 async function typography(name, enlarged) {
   const samples = await page.evaluate(() => {
     const visible = element => element.checkVisibility({ visibilityProperty: true });
@@ -159,6 +174,79 @@ async function layout(width, name, enlarged = false) {
   assert.ok(result.panels.every(panel => panel.height > 150), `${name}: content panel collapsed`);
   await typography(name, enlarged);
   await shot(name);
+}
+
+async function annotationLayout(name, expanded, enlarged, minimumPageHeight) {
+  const geometry = await drawer().evaluate((element, expanded) => {
+    const drawer = element.getBoundingClientRect();
+    const pane = element.closest(".document-panel").getBoundingClientRect();
+    const content = element.previousElementSibling.getBoundingClientRect();
+    const stage = element.parentElement.querySelector(".pdf-canvas-stage")?.getBoundingClientRect();
+    const scroll = element.querySelector(".annotations-scroll");
+    const controls = [...element.querySelectorAll("button, textarea, input")].filter(control => control.checkVisibility()).map(control => {
+      const { left, right, top, bottom } = control.getBoundingClientRect();
+      return { label: control.textContent.trim() || control.getAttribute("aria-label"), left, right, top, bottom };
+    });
+    return {
+      horizontalOverflow: document.documentElement.scrollWidth > innerWidth || drawer.left < pane.left || drawer.right > pane.right || (expanded && scroll.scrollWidth > scroll.clientWidth + 1),
+      documentHeight: content.height,
+      pdfVisibleHeight: stage ? Math.min(content.bottom, stage.bottom) - Math.max(content.top, stage.top) : null,
+      drawerHeight: drawer.height,
+      scrollHeight: scroll.clientHeight,
+      footerBottom: element.nextElementSibling.getBoundingClientRect().bottom,
+      viewportHeight: innerHeight,
+      headingHeight: element.firstElementChild.getBoundingClientRect().height,
+      outside: controls.filter(control => control.left < drawer.left || control.right > drawer.right || control.top < drawer.top && !expanded || control.bottom > drawer.bottom && !expanded),
+    };
+  }, expanded);
+  assert.equal(geometry.horizontalOverflow, false, name);
+  assert.deepEqual(geometry.outside, [], `${name}: annotation controls outside drawer`);
+  assert.ok(geometry.documentHeight >= 100, `${name}: document height ${geometry.documentHeight}px`);
+  assert.ok(geometry.footerBottom <= geometry.viewportHeight, `${name}: reader footer outside viewport`);
+  if (geometry.pdfVisibleHeight !== null) assert.ok(geometry.pdfVisibleHeight >= minimumPageHeight, `${name}: visible PDF stage ${geometry.pdfVisibleHeight}px`);
+  if (!expanded) assert.ok(geometry.drawerHeight <= geometry.headingHeight + 2, `${name}: collapsed drawer occupies more than its header`);
+  if (expanded) assert.ok(geometry.scrollHeight >= 40, `${name}: annotation scroll area ${geometry.scrollHeight}px`);
+  await typography(name, enlarged);
+  report.layouts.push({ name, enlarged, expanded, ...geometry });
+}
+
+async function annotationContrast(name) {
+  const { clip, points } = await drawer().evaluate(element => {
+    const { x, y, right, bottom } = element.getBoundingClientRect();
+    const clip = { x: Math.floor(x), y: Math.floor(y), width: Math.ceil(right) - Math.floor(x), height: Math.ceil(bottom) - Math.floor(y) };
+    const points = [];
+    const scrollBox = element.querySelector(".annotations-scroll").getBoundingClientRect();
+    const range = document.createRange();
+    function sample(owner, node) {
+      if (!owner.checkVisibility({ opacityProperty: true }) || owner.closest(":disabled")) return;
+      if (node) range.selectNodeContents(node);
+      const boxes = node ? range.getClientRects() : [owner.getBoundingClientRect()];
+      const color = getComputedStyle(owner).color.match(/\d+/g).map(Number);
+      const bounds = owner.getBoundingClientRect();
+      const inside = owner.closest(".annotations-scroll") ? scrollBox : { x, y, right, bottom };
+      const label = node?.textContent.trim() || owner.getAttribute("aria-label") || owner.tagName;
+      for (const box of boxes) {
+        const start = Math.max(box.x, bounds.x, inside.x) + 2;
+        const end = Math.min(box.right, bounds.right, inside.right) - 2;
+        const row = box.y + (node ? box.height / 2 : 12);
+        if (start >= end || row <= inside.y + 1 || row >= inside.bottom - 1) continue;
+        for (const fraction of [.25, .5, .75]) points.push({ x: Math.floor(start + (end - start) * fraction) - clip.x, y: Math.floor(row) - clip.y, color, label });
+      }
+    }
+    const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+    while (walker.nextNode()) if (walker.currentNode.textContent.trim()) sample(walker.currentNode.parentElement, walker.currentNode);
+    for (const field of element.querySelectorAll("textarea, input")) sample(field);
+    return { clip, points };
+  });
+  const backdrop = await page.screenshot({ clip, scale: "css", style: ".annotations-drawer, .annotations-drawer * { color: transparent !important; caret-color: transparent !important; }" });
+  const { data, info } = await sharp(backdrop).removeAlpha().raw().toBuffer({ resolveWithObject: true });
+  const rendered = points.map(({ x, y, color, label }) => {
+    const offset = (y * info.width + x) * info.channels;
+    return { label, ratio: contrastRatio(color, [...data.subarray(offset, offset + 3)]) };
+  });
+  assert.ok(rendered.length >= 6, `${name}: insufficient rendered contrast samples`);
+  assert.deepEqual(rendered.filter(({ ratio }) => !(ratio >= 4.5)), [], `${name}: rendered contrast below 4.5:1`);
+  report.contrast.push({ name, renderedSamples: rendered.length, renderedMinimum: Math.min(...rendered.map(sample => sample.ratio)) });
 }
 try {
   browser = await chromium.launch({ headless: true, ...(process.env.PLAYWRIGHT_CHANNEL ? { channel: process.env.PLAYWRIGHT_CHANNEL } : {}) });
@@ -474,6 +562,180 @@ try {
     assert.equal(await page.locator(".markdown-image").count(), 0);
     await typography("missing-markdown-resources", false);
     await shot("missing-prototype-resources");
+  });
+  const sourceQuote = "First observation";
+  const previewQuote = "Second observation";
+  const sourceBody = "补充核对第一项观察。\n保留正文换行。";
+  const previewBody = "复核第二项观察。";
+  const pdfBody = "对照第二页的资料。";
+  await check("Markdown source and preview selections become editable, independently foldable annotations", async () => {
+    await upload(inputArchive);
+    await fileSelect("Research note");
+    await page.getByRole("button", { name: "源码", exact: true }).click();
+    await page.getByLabel("Markdown 正文").evaluate((editor, quote) => {
+      editor.focus();
+      const start = editor.value.indexOf(quote);
+      editor.setSelectionRange(start, start + quote.length);
+    }, sourceQuote);
+    assert.equal(await drawerToggle().getAttribute("aria-expanded"), "false");
+    await addAnnotation("初始正文", { quote: sourceQuote });
+    assert.equal(await drawerToggle().getAttribute("aria-expanded"), "true");
+    await annotationCards().first().getByLabel("批注正文").fill(sourceBody);
+    await page.getByRole("button", { name: "预览", exact: true }).click();
+    await page.locator(".markdown-preview-wrap").getByText(previewQuote, { exact: true }).evaluate(text => {
+      const range = new Range();
+      range.selectNodeContents(text);
+      window.getSelection().removeAllRanges();
+      window.getSelection().addRange(range);
+    });
+    await addAnnotation(previewBody, { quote: previewQuote });
+    await drawer().getByRole("button", { name: "全部折叠", exact: true }).click();
+    assert.deepEqual(await annotationCards().locator(".annotation-card-toggle").evaluateAll(items => items.map(item => item.getAttribute("aria-expanded"))), ["false", "false"]);
+    await drawer().getByRole("button", { name: "全部展开", exact: true }).click();
+    assert.deepEqual(await annotationCards().locator(".annotation-card-toggle").evaluateAll(items => items.map(item => item.getAttribute("aria-expanded"))), ["true", "true"]);
+    const sourceCard = annotationCards().filter({ hasText: sourceQuote });
+    await sourceCard.getByRole("button", { name: "折叠第 2 条批注", exact: true }).press("Enter");
+    await sourceCard.getByLabel("批注正文").waitFor({ state: "hidden" });
+    await sourceCard.getByRole("button", { name: "展开第 2 条批注", exact: true }).press("Space");
+    assert.equal(await sourceCard.getByLabel("批注正文").inputValue(), sourceBody);
+    await sourceCard.getByRole("button", { name: "折叠第 2 条批注", exact: true }).click();
+    await drawerToggle().click();
+    await drawer().locator(".annotations-scroll").waitFor({ state: "hidden" });
+    await drawerToggle().click();
+    await drawer().locator(".annotations-scroll").waitFor();
+    await addAnnotation("这条批注将删除。");
+    await annotationCards().first().getByRole("button", { name: "删除第 1 条批注", exact: true }).click();
+    assert.equal(await annotationCards().count(), 2);
+    assert.match(await page.locator(".map-node .node-content").filter({ hasText: "Research note" }).innerText(), /2 条批注/);
+    assert.match(await page.locator(".reader-footer").innerText(), /2 条批注/);
+    assert.doesNotMatch(await page.locator(".map-node .node-content").filter({ hasText: "Related note" }).innerText(), /条批注/);
+    await page.getByRole("button", { name: "源码", exact: true }).click();
+    assert.equal(await page.getByLabel("Markdown 正文").inputValue(), markdown);
+  });
+  await check("PDF annotations capture the active page, support page editing and jump from a collapsed card", async () => {
+    await fileSelect("Reference PDF");
+    await pdfReady(1);
+    await page.getByRole("button", { name: "下一页", exact: true }).click();
+    await pdfReady(2);
+    await addAnnotation(pdfBody, { pdfPage: 2 });
+    const card = annotationCards().first();
+    await card.getByLabel("摘录").fill("第二页摘录");
+    await card.getByLabel("PDF 页码").fill("1");
+    await card.getByRole("button", { name: "跳转到 PDF 第 1 页", exact: true }).click();
+    await pdfReady(1);
+    await card.getByLabel("PDF 页码").fill("2");
+    await card.getByRole("button", { name: "折叠第 1 条批注", exact: true }).click();
+    await card.getByRole("button", { name: "跳转到 PDF 第 2 页", exact: true }).click();
+    await pdfReady(2);
+  });
+  await check("linear reading expands article annotations and opens their editor", async () => {
+    await page.getByRole("button", { name: "线性", exact: true }).click();
+    const article = page.locator(".linear-article").filter({ has: page.getByRole("heading", { name: "Research note", exact: true }) });
+    const section = article.locator(".article-annotations");
+    const toggle = section.locator(".annotations-toggle");
+    assert.equal(await toggle.getAttribute("aria-expanded"), "false");
+    await toggle.click();
+    await section.getByText(previewBody, { exact: true }).waitFor();
+    await section.getByRole("button", { name: "展开第 2 条批注", exact: true }).click();
+    await section.getByText(sourceBody, { exact: false }).waitFor();
+    await section.getByRole("button", { name: "折叠第 2 条批注", exact: true }).click();
+    await shot("annotations-linear");
+    await toggle.click();
+    await section.locator(".annotation-list").waitFor({ state: "hidden" });
+    await toggle.click();
+    await section.getByRole("button", { name: "编辑批注", exact: true }).click();
+    assert.equal(await drawerToggle().getAttribute("aria-expanded"), "true");
+    assert.equal(await page.getByLabel("节点标题").inputValue(), "Research note");
+    await page.getByRole("button", { name: "Map", exact: true }).click();
+  });
+  await check("ZIP roundtrip preserves annotations, PDF pages, fold states and original bytes", async () => {
+    const pending = page.waitForEvent("download");
+    await page.getByRole("button", { name: "导出工程", exact: true }).click();
+    const archivePath = join(artifacts, "annotations-roundtrip.zip");
+    await (await pending).saveAs(archivePath);
+    const archive = await readFile(archivePath);
+    const entries = unzipSync(archive);
+    assert.equal(strFromU8(entries["notes/note.md"]), markdown);
+    assert.deepEqual(Buffer.from(entries["sources/reference.pdf"]), pdf);
+    const snapshot = JSON.parse(strFromU8(entries["workspace.json"]));
+    const expected = [
+      [{ body: previewBody, quote: previewQuote, collapsed: false }, { body: sourceBody, quote: sourceQuote, collapsed: true }],
+      [{ body: pdfBody, quote: "第二页摘录", page: 2, collapsed: true }],
+    ];
+    assert.deepEqual(snapshot.nodes.slice(0, 2).map(node => node.annotations.map(({ id, createdAt, ...item }) => {
+      assert.ok(id);
+      assert.equal(new Date(createdAt).toISOString(), createdAt);
+      return item;
+    })), expected);
+    assert.equal(Object.hasOwn(snapshot.nodes[2], "annotations"), false);
+    await upload(archive, "annotations-reopened.zip");
+    await fileSelect("Research note");
+    if (await drawerToggle().getAttribute("aria-expanded") === "false") await drawerToggle().click();
+    assert.equal(await annotationCards().first().getByLabel("批注正文").inputValue(), previewBody);
+    assert.equal(await annotationCards().first().getByLabel("摘录").inputValue(), previewQuote);
+    await annotationCards().nth(1).getByRole("button", { name: "展开第 2 条批注", exact: true }).click();
+    assert.equal(await annotationCards().nth(1).getByLabel("批注正文").inputValue(), sourceBody);
+    assert.equal(await annotationCards().nth(1).getByLabel("摘录").inputValue(), sourceQuote);
+    await annotationCards().nth(1).getByRole("button", { name: "折叠第 2 条批注", exact: true }).click();
+    await fileSelect("Reference PDF");
+    await pdfReady(2);
+    await drawerToggle().click();
+    const card = annotationCards().first();
+    await card.getByRole("button", { name: "跳转到 PDF 第 2 页", exact: true }).waitFor();
+    await card.getByRole("button", { name: "展开第 1 条批注", exact: true }).click();
+    assert.equal(await card.getByLabel("批注正文").inputValue(), pdfBody);
+    assert.equal(await card.getByLabel("摘录").inputValue(), "第二页摘录");
+    assert.equal(await card.getByLabel("PDF 页码").inputValue(), "2");
+  });
+  await check("both appearances retain usable Markdown and PDF drawers at all widths and 200 percent text", async () => {
+    const appearance = page.getByRole("button", { name: "切换深浅外观", exact: true });
+    for (const theme of ["light", "dark"]) {
+      if (theme === "dark") await appearance.click();
+      for (const kind of ["markdown", "pdf"]) {
+        await page.setViewportSize({ width: 1440, height: 900 });
+        await fileSelect(kind === "markdown" ? "Research note" : "Reference PDF");
+        if (kind === "pdf") await pdfReady(2);
+        for (const width of [1440, 1024, 961, 960, 740, 390]) {
+          await page.setViewportSize({ width, height: 900 });
+          for (const enlarged of [false, true]) {
+            await page.evaluate(enlarged => { document.documentElement.style.fontSize = enlarged ? "32px" : ""; }, enlarged);
+            for (const expanded of [false, true]) {
+              if ((await drawerToggle().getAttribute("aria-expanded") === "true") !== expanded) await drawerToggle().click();
+              if (expanded) await drawer().locator(".annotations-scroll").evaluate(element => { element.scrollTop = 0; });
+              await page.mouse.move(0, 0);
+              const name = `annotations-${theme}-${kind}-${width}-${expanded ? "open" : "closed"}${enlarged ? "-text200" : ""}`;
+              await annotationLayout(name, expanded, enlarged, 50);
+              await annotationContrast(name);
+              if ((width === 1440 || width === 390) && (!enlarged || width === 390)) await shot(name);
+              if (width === 390 && enlarged && expanded) {
+                const body = annotationCards().first().getByLabel("批注正文");
+                await body.scrollIntoViewIfNeeded();
+                await body.press("Home");
+                const field = await body.evaluate(element => {
+                  const field = element.getBoundingClientRect();
+                  const scroll = element.closest(".annotations-scroll").getBoundingClientRect();
+                  return { visibleHeight: Math.min(field.bottom, scroll.bottom) - Math.max(field.top, scroll.top), lineHeight: parseFloat(getComputedStyle(element).lineHeight), focusVisible: element.matches(":focus-visible") };
+                });
+                assert.ok(field.visibleHeight >= field.lineHeight && field.focusVisible, `${name}: enlarged annotation body remains readable and keyboard-accessible`);
+                await shot(`${name}-body`);
+                await body.blur();
+              }
+            }
+          }
+        }
+        await page.evaluate(() => { document.documentElement.style.fontSize = ""; });
+      }
+    }
+    const cdp = await context.newCDPSession(page);
+    for (const feature of ["prefers-reduced-transparency", "prefers-contrast", "prefers-reduced-motion"]) {
+      const value = feature === "prefers-contrast" ? "more" : "reduce";
+      await cdp.send("Emulation.setEmulatedMedia", { features: [{ name: feature, value }] });
+      assert.ok(await page.evaluate(({ feature, value }) => matchMedia(`(${feature}: ${value})`).matches, { feature, value }));
+      if (feature === "prefers-reduced-motion") assert.equal(await drawerToggle().evaluate(button => getComputedStyle(button).transitionDuration), "0s");
+      else assert.equal(await drawer().evaluate(element => getComputedStyle(element).backgroundImage), "none");
+      await annotationContrast(`annotations-${feature}`);
+    }
+    await cdp.detach();
   });
   assert.deepEqual(report.pageErrors, [], "browser runtime errors");
   assert.deepEqual(report.consoleErrors, [], "browser console errors");

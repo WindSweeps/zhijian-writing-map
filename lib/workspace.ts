@@ -1,4 +1,13 @@
 /** Portable project storage. Documents stay as Markdown; PDF bytes are never rewritten. */
+export type ProjectAnnotation = {
+  id: string;
+  quote?: string;
+  body: string;
+  page?: number;
+  collapsed?: boolean;
+  createdAt?: string;
+};
+
 export type ProjectNode = {
   id: string;
   title: string;
@@ -9,6 +18,7 @@ export type ProjectNode = {
   position: { x: number; y: number };
   page: number;
   note: string;
+  annotations?: ProjectAnnotation[];
 };
 
 export type ProjectLink = { id: string; source: string; target: string; targetPage?: number; label: string };
@@ -104,6 +114,30 @@ function requirePage(value: unknown, label: string): number {
   return value;
 }
 
+function validateAnnotations(value: unknown, kind: ProjectNode["kind"]): ProjectAnnotation[] {
+  if (!Array.isArray(value)) throw new Error("节点批注必须是数组");
+  const ids = new Set<string>();
+  return Array.from(value, (item): ProjectAnnotation => {
+    if (!record(item)) throw new Error("批注格式错误");
+    const id = requireId(item.id, "批注 ID");
+    if (/\p{Cc}/u.test(id)) throw new Error("批注 ID 不能包含控制字符");
+    if (ids.has(id)) throw new Error(`批注 ID 重复：${id}`);
+    ids.add(id);
+    const annotation: ProjectAnnotation = { id, body: requireString(item.body, "批注正文") };
+    if (item.quote !== undefined) annotation.quote = requireString(item.quote, "批注摘录");
+    if (item.createdAt !== undefined) annotation.createdAt = requireString(item.createdAt, "批注创建时间");
+    if (item.collapsed !== undefined) {
+      if (typeof item.collapsed !== "boolean") throw new Error("批注折叠状态必须是布尔值");
+      annotation.collapsed = item.collapsed;
+    }
+    if (item.page !== undefined) {
+      if (kind !== "pdf") throw new Error("只有 PDF 批注可以指定页码");
+      annotation.page = requirePage(item.page, "批注页码");
+    }
+    return annotation;
+  });
+}
+
 export function validateProject(value: unknown): Project {
   if (!record(value) || value.format !== "zhijian" || value.version !== 2) throw new Error("workspace.json 格式不受支持（需要枝间 v2 工程）");
   if (!Array.isArray(value.nodes) || !Array.isArray(value.links)) throw new Error("工程缺少 nodes 或 links 数组");
@@ -120,7 +154,8 @@ export function validateProject(value: unknown): Project {
     const color = item.color === null ? null : requireString(item.color, "分支颜色");
     if (color !== null && !/^#[0-9a-f]{6}$/i.test(color)) throw new Error(`分支颜色无效：${id}`);
     if (!record(item.position) || typeof item.position.x !== "number" || typeof item.position.y !== "number" || !Number.isFinite(item.position.x) || !Number.isFinite(item.position.y)) throw new Error(`节点坐标无效：${id}`);
-    return { id, title: requireString(item.title, "节点标题"), kind: item.kind, path, parentId, color, position: { x: item.position.x, y: item.position.y }, page: requirePage(item.page, "PDF 页码"), note: requireString(item.note, "节点旁注") };
+    const annotations = item.annotations === undefined ? undefined : validateAnnotations(item.annotations, item.kind);
+    return { id, title: requireString(item.title, "节点标题"), kind: item.kind, path, parentId, color, position: { x: item.position.x, y: item.position.y }, page: requirePage(item.page, "PDF 页码"), note: requireString(item.note, "节点旁注"), ...(annotations?.length ? { annotations } : {}) };
   });
   if (value.resources !== undefined && !Array.isArray(value.resources)) throw new Error("工程 resources 必须是文件路径数组");
   const resources = (value.resources ?? []).map((path: unknown) => safePath(requireString(path, "资源路径")));

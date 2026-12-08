@@ -48,6 +48,8 @@ const node = (id, kind, path, x, y) => ({ id, kind, path, title: id, parentId: n
 const project = { format: "zhijian", version: 2, title: "Synthetic desktop project", nodes: [node("Desktop note", "markdown", "notes/note.md", 50, 60), node("PDF reference", "pdf", "sources/reference.pdf", 370, 220)], links: [], view: { mode: "map", zoom: 1 }, sideNote: "", resources: ["assets/test.png"] };
 const markdown = "# Native desktop note\r\n\r\nRead [reference page two](../sources/reference.pdf#page=2).\r\n\r\n![Synthetic image](../assets/test.png)\r\n";
 const revised = `${markdown}\n## Edited in the Mac app\n\n中文正文与 multiple lines.\nNext line survives native save.\n`;
+const noteAnnotation = { quote: "中文正文", body: "检查正文顺序。", collapsed: true };
+const pdfAnnotation = { quote: "SYNTHETIC SECOND PAGE", body: "核对第二页。", page: 2, collapsed: true };
 const pdf = makePDF();
 const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aZV8AAAAASUVORK5CYII=", "base64");
 const inputFiles = { "workspace.json": JSON.stringify(project, null, 2), "notes/note.md": markdown, "sources/reference.pdf": pdf, "assets/test.png": png, "unrelated.txt": "Unrelated existing file must survive." };
@@ -76,6 +78,33 @@ async function pdfReady(number) {
   await page.waitForFunction(() => document.querySelector(".pdf-canvas-stage")?.getAttribute("aria-busy") === "false" && document.querySelector("canvas")?.width > 0);
 }
 async function selectFile(title) { await page.locator(".file-row").filter({ has: page.locator("strong", { hasText: title }) }).click(); }
+const annotationDrawer = () => page.locator(".annotations-drawer");
+async function createFoldedAnnotation({ quote, body, page: targetPage }) {
+  const drawer = annotationDrawer();
+  await drawer.getByRole("button", { name: "新建批注", exact: true }).click();
+  const form = drawer.getByRole("form", { name: "新建批注表单" });
+  if (targetPage) {
+    assert.equal(await form.getByLabel("PDF 页码").inputValue(), String(targetPage));
+    await form.getByLabel("摘录").fill(quote);
+  } else assert.equal(await form.getByLabel("摘录").inputValue(), quote);
+  await form.getByLabel("批注正文").fill(body);
+  await form.getByRole("button", { name: "添加批注", exact: true }).click();
+  const card = drawer.locator(".annotation-list .annotation-card");
+  assert.equal(await card.getByLabel("批注正文").inputValue(), body);
+  await card.getByRole("button", { name: "折叠第 1 条批注", exact: true }).click();
+  await card.getByLabel("批注正文").waitFor({ state: "hidden" });
+}
+async function verifyFoldedAnnotation({ quote, body, page: targetPage }) {
+  const drawer = annotationDrawer();
+  await drawer.getByRole("button", { name: "展开批注抽屉", exact: true }).click();
+  const card = drawer.locator(".annotation-list .annotation-card");
+  if (targetPage) await card.getByRole("button", { name: `跳转到 PDF 第 ${targetPage} 页` }).waitFor();
+  await card.getByRole("button", { name: "展开第 1 条批注", exact: true }).click();
+  assert.equal(await card.getByLabel("批注正文").inputValue(), body);
+  assert.equal(await card.getByLabel("摘录").inputValue(), quote);
+  if (targetPage) assert.equal(await card.getByLabel("PDF 页码").inputValue(), String(targetPage));
+  await card.getByRole("button", { name: "折叠第 1 条批注", exact: true }).click();
+}
 function observeWindow(window) {
   window.on("console", msg => { if (msg.type() === "error") report.consoleErrors.push(msg.text()); });
   window.on("pageerror", error => report.pageErrors.push(error.message));
@@ -178,9 +207,27 @@ try {
     await page.getByRole("button", { name: "上一页", exact: true }).click(); await pdfReady(1);
     await page.getByRole("button", { name: "下一页", exact: true }).click(); await pdfReady(2);
   });
+  await check("native Markdown and PDF annotations create and fold offline", async () => {
+    await createFoldedAnnotation(pdfAnnotation);
+    await selectFile("Desktop note");
+    await page.getByRole("button", { name: "源码", exact: true }).click();
+    await page.getByLabel("Markdown 正文").evaluate((editor, quote) => {
+      editor.focus();
+      const start = editor.value.indexOf(quote);
+      editor.setSelectionRange(start, start + quote.length);
+    }, noteAnnotation.quote);
+    await createFoldedAnnotation(noteAnnotation);
+    assert.equal(await page.locator(".save-status").innerText(), "未保存");
+    await screenshot("desktop-markdown-annotation-folded");
+  });
   await check("native Save menu writes the connected directory and preserves unrelated files", async () => {
     await triggerMenu("CmdOrCtrl+S"); await waitSaved();
     const saved = await assertSaved(source, normalizedRevised); assert.equal(saved.nodes[1].page, 2);
+    assert.deepEqual(saved.nodes.map(node => node.annotations.map(({ id, createdAt, ...annotation }) => {
+      assert.ok(id);
+      assert.equal(new Date(createdAt).toISOString(), createdAt);
+      return annotation;
+    })), [[noteAnnotation], [pdfAnnotation]]);
     assert.equal(await readFile(join(source, "unrelated.txt"), "utf8"), inputFiles["unrelated.txt"]);
   });
   await check("native Save As copies a portable project and native Open restores it", async () => {
@@ -192,6 +239,13 @@ try {
     await page.getByRole("button", { name: "源码", exact: true }).click();
     assert.equal(await page.getByLabel("Markdown 正文").inputValue(), normalizedRevised);
     await selectFile("PDF reference"); await pdfReady(2);
+  });
+  await check("native folder reopen restores both annotations and their collapsed state", async () => {
+    await verifyFoldedAnnotation(pdfAnnotation);
+    await screenshot("desktop-pdf-annotation-restored");
+    await selectFile("Desktop note");
+    await verifyFoldedAnnotation(noteAnnotation);
+    await triggerMenu("CmdOrCtrl+S"); await waitSaved("Saved copy");
   });
   await check("bridge rejects unauthorized tokens and traversal without filesystem writes", async () => {
     const invalidToken = await page.evaluate(async () => { try { await window.zhijianDesktop.saveFolder("not-a-granted-token", [{ path: "outside.md", data: new Uint8Array([1]) }]); return "allowed"; } catch (error) { return error.message; } });

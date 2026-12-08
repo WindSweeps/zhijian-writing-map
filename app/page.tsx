@@ -2,10 +2,11 @@
 
 import { useEffect, useRef, useState, type CSSProperties, type PointerEvent } from "react";
 import { zip, unzipSync } from "fflate";
+import { AnnotationsPanel, ArticleAnnotations } from "./components/AnnotationsPanel";
 import { MarkdownPreview, PDFReader } from "./components/DocumentView";
 import { endDrag, PaneSeparator, startDrag, trackSheen, useWorkspaceChrome } from "./components/WorkspaceChrome";
 import type { DesktopCommand, DesktopFolder, DesktopFile } from "../lib/desktop";
-import { emptyWorkspace, loadWorkspace, readDirectory, saveDirectory, serializeWorkspace, safePath, type Workspace, type ProjectNode, type Project, type WorkspaceDirectoryHandle } from "../lib/workspace";
+import { emptyWorkspace, loadWorkspace, readDirectory, saveDirectory, serializeWorkspace, safePath, type Workspace, type ProjectAnnotation, type ProjectNode, type Project, type WorkspaceDirectoryHandle } from "../lib/workspace";
 
 const palette = ["#427261", "#a3643e", "#496fa3", "#816497", "#a35760"];
 type Directory = WorkspaceDirectoryHandle & { name: string; requestPermission?: (options: { mode: "readwrite" }) => Promise<string> };
@@ -42,6 +43,8 @@ export default function Home() {
   const [search, setSearch] = useState("");
   const [editorMode, setEditorMode] = useState<"edit" | "preview">("edit");
   const [inspectorTab, setInspectorTab] = useState<"content" | "relations">("content");
+  const [annotationDrawer, setAnnotationDrawer] = useState<string | null>(null);
+  const [workspaceSession, setWorkspaceSession] = useState(0);
   const [linkTarget, setLinkTarget] = useState("");
   const [linkLabel, setLinkLabel] = useState("");
   const [linkPage, setLinkPage] = useState(1);
@@ -56,6 +59,9 @@ export default function Home() {
   const archiveInput = useRef<HTMLInputElement>(null);
   const revision = useRef(0);
   const canvasRef = useRef<HTMLDivElement>(null);
+  const markdownEditor = useRef<HTMLTextAreaElement>(null);
+  const markdownPreview = useRef<HTMLDivElement>(null);
+  const annotationToggle = useRef<HTMLButtonElement>(null);
   const pan = useRef<{ x: number; y: number; left: number; top: number } | null>(null);
   const drag = useRef<{ id: string; clientX: number; clientY: number; x: number; y: number } | null>(null);
   const { project } = workspace;
@@ -83,9 +89,31 @@ export default function Home() {
   }
   function updateProject(patch: Partial<Project>) { change(w => ({ ...w, project: { ...w.project, ...patch } })); }
   function updateNode(id: string, patch: Partial<ProjectNode>) { change(w => ({ ...w, project: { ...w.project, nodes: w.project.nodes.map(n => n.id === id ? { ...n, ...patch } : n) } })); }
+  function updateAnnotations(id: string, update: (annotations: ProjectAnnotation[]) => ProjectAnnotation[]) {
+    change(w => ({ ...w, project: { ...w.project, nodes: w.project.nodes.map(node => {
+      if (node.id !== id) return node;
+      const annotations = update(node.annotations ?? []);
+      const next: ProjectNode = { ...node, annotations };
+      if (!annotations.length) delete next.annotations;
+      return next;
+    }) } }));
+  }
+  function selectedQuote() {
+    const editor = markdownEditor.current;
+    if (editor) return editor.value.slice(editor.selectionStart, editor.selectionEnd);
+    const preview = markdownPreview.current;
+    const selection = window.getSelection();
+    if (!preview || !selection || selection.isCollapsed || !preview.contains(selection.anchorNode) || !preview.contains(selection.focusNode)) return "";
+    return selection.toString();
+  }
   function selectNode(id: string, page?: number) {
     setActiveId(id); setInspectorTab("content"); setLinkTarget(""); setMobilePane("reader");
     if (page) updateNode(id, { page });
+  }
+  function editAnnotations(id: string) {
+    selectNode(id);
+    setAnnotationDrawer(id);
+    requestAnimationFrame(() => annotationToggle.current?.focus());
   }
   function handleError(value: unknown) {
     if (value instanceof Error && value.name === "AbortError") return;
@@ -97,6 +125,7 @@ export default function Home() {
     desktopDirectory.current = nativeFolder;
     setDirectoryName(nativeFolder?.name || handle?.name || ""); setWorkspace(next); revision.current += 1;
     setDirty(isDirty); setActiveId(next.project.nodes[0]?.id || null); setInspectorTab("content"); setSearch(""); setError("");
+    setWorkspaceSession(session => session + 1); setAnnotationDrawer(null);
     setNotice(next.warnings.length ? next.warnings.join("；") : `已打开 · ${next.project.title}`);
   }
 
@@ -376,21 +405,39 @@ export default function Home() {
                     const [dx, dy] = vectors[event.key];
                     updateNode(n.id, { position: { x: Math.max(12, n.position.x + dx), y: Math.max(12, n.position.y + dy) } });
                   }}>⠿</button>
-                  <button className="node-content" aria-pressed={activeId === n.id} onClick={() => selectNode(n.id)}><span className={`file-type ${n.kind}`}>{n.kind === "markdown" ? "M↓" : "PDF"}</span><strong title={n.title}>{n.title}</strong><span>{n.kind === "pdf" ? `第 ${n.page} 页` : `${(workspace.documents[n.id] || "").length} 字符`}<i> · </i>{project.links.filter(l => l.source === n.id || l.target === n.id).length} 条关联</span></button>
+                  <button className="node-content" aria-pressed={activeId === n.id} onClick={() => selectNode(n.id)}><span className={`file-type ${n.kind}`}>{n.kind === "markdown" ? "M↓" : "PDF"}</span><strong title={n.title}>{n.title}</strong><span>{n.kind === "pdf" ? `第 ${n.page} 页` : `${(workspace.documents[n.id] || "").length} 字符`}<i> · </i>{project.links.filter(l => l.source === n.id || l.target === n.id).length} 条关联{n.annotations?.length ? <> · <span className="keep-together">{n.annotations.length} 条批注</span></> : null}</span></button>
                 </div>)}
               </div>
             </div>
             <div className="map-footer" onPointerMove={trackSheen}><span><i className="legend-line" />层级 <i className="legend-line dashed" />引用</span><div><button disabled={zoom <= .6} aria-label="缩小图间距" onClick={() => updateProject({ view: { ...project.view, zoom: Math.max(.6, zoom - .2) } })}>−</button><output>{Math.round(zoom * 100)}%</output><button disabled={zoom >= 1.8} aria-label="放大图间距" onClick={() => updateProject({ view: { ...project.view, zoom: Math.min(1.8, zoom + .2) } })}>＋</button><button onClick={autoLayout}>整理布局</button></div></div>
           </div>
-        </> : <div className="linear-content">{!nodes.some(n => n.kind === "markdown") && <p>尚无 Markdown 正文。在左侧新建笔记开始写作。</p>}{nodes.filter(n => n.kind === "markdown").map(n => <article key={n.id} className="linear-article"><button className="article-title" onClick={() => selectNode(n.id)}><h2>{n.title}</h2><span>编辑 ↗</span></button><MarkdownPreview text={workspace.documents[n.id] || ""} path={n.path} assets={workspace.assets} onNavigate={navigateFile} /><div className="article-references">{project.links.filter(l => l.source === n.id).map(l => <button key={l.id} onClick={() => selectNode(l.target, l.targetPage)}><Icon name="link" />{nodes.find(t => t.id === l.target)?.title}{l.targetPage ? ` · p.${l.targetPage}` : ""}</button>)}</div></article>)}</div>}
+        </> : <div className="linear-content">
+          {!nodes.some(n => n.kind === "markdown") && <p>尚无 Markdown 正文。在左侧新建笔记开始写作。</p>}
+          {nodes.filter(n => n.kind === "markdown").map(n => <article key={n.id} className="linear-article">
+            <button className="article-title" onClick={() => selectNode(n.id)}><h2>{n.title}</h2><span>编辑 ↗</span></button>
+            <MarkdownPreview text={workspace.documents[n.id] || ""} path={n.path} assets={workspace.assets} onNavigate={navigateFile} />
+            <div className="article-references">{project.links.filter(l => l.source === n.id).map(l => <button key={l.id} onClick={() => selectNode(l.target, l.targetPage)}><Icon name="link" />{nodes.find(t => t.id === l.target)?.title}{l.targetPage ? ` · p.${l.targetPage}` : ""}</button>)}</div>
+            {n.annotations?.length ? <ArticleAnnotations key={workspaceSession} annotations={n.annotations} disabled={busy} onEdit={() => editAnnotations(n.id)} update={update => updateAnnotations(n.id, update)} /> : null}
+          </article>)}
+        </div>}
       </section>
       <aside className="document-panel" id="reader-pane" aria-label="文档阅读编辑区"><div className="panel-heading"><h2>{active ? active.kind === "pdf" ? "PDF 阅读" : "Markdown 编辑" : "阅读与编辑"}</h2>{active && <button aria-label="关闭当前文档" onClick={() => setActiveId(null)}><Icon name="close" /></button>}</div>{!active ? <div className="reader-empty"><Icon name="file" /><h2><span className="keep-together">选择</span><wbr /><span className="keep-together">一个文件</span></h2><p>点击脑图节点或文件列表，在这里<span className="keep-together">阅读和编辑。</span></p></div> : <>
           <div className="document-heading"><input aria-label="节点标题" value={active.title} disabled={busy} onChange={e => updateNode(active.id, { title: e.target.value })} /><span title={active.path}>{active.path}</span></div><div className="reader-tabs"><div className="reader-segments"><button aria-pressed={inspectorTab === "content"} onClick={() => setInspectorTab("content")}>内容</button><button aria-pressed={inspectorTab === "relations"} onClick={() => setInspectorTab("relations")}><Icon name="link" />关联 · {activeLinks.length}</button></div>{inspectorTab === "content" && active.kind === "markdown" && <div className="reader-segments"><button aria-pressed={editorMode === "edit"} onClick={() => setEditorMode("edit")}>源码</button><button aria-pressed={editorMode === "preview"} onClick={() => setEditorMode("preview")}>预览</button></div>}</div>
-          {inspectorTab === "content" ? <div className="document-content">{active.kind === "pdf" ? <PDFReader file={workspace.assets[active.path]} page={active.page} onPageChange={page => updateNode(active.id, { page })} /> : editorMode === "edit" ? <textarea className="markdown-editor" aria-label="Markdown 正文" value={workspace.documents[active.id] || ""} disabled={busy || !Object.hasOwn(workspace.documents, active.id)} placeholder={"# 标题\n\n在这里写作，也可以用 Markdown 链接引用其他文件。"} spellCheck={false} onChange={e => change(w => ({ ...w, documents: { ...w.documents, [active.id]: e.target.value } }))} /> : <div className="markdown-preview-wrap"><MarkdownPreview text={workspace.documents[active.id] || ""} path={active.path} assets={workspace.assets} onNavigate={navigateFile} /></div>}</div> : <div className="relations-panel">
+          {inspectorTab === "content" ? <>
+            <div className="document-content">{active.kind === "pdf" ? <PDFReader file={workspace.assets[active.path]} page={active.page} onPageChange={page => updateNode(active.id, { page })} /> : editorMode === "edit" ? <textarea key={active.id} ref={markdownEditor} className="markdown-editor" aria-label="Markdown 正文" value={workspace.documents[active.id] || ""} disabled={busy || !Object.hasOwn(workspace.documents, active.id)} placeholder={"# 标题\n\n在这里写作，也可以用 Markdown 链接引用其他文件。"} spellCheck={false} onChange={e => change(w => ({ ...w, documents: { ...w.documents, [active.id]: e.target.value } }))} /> : <div ref={markdownPreview} className="markdown-preview-wrap"><MarkdownPreview text={workspace.documents[active.id] || ""} path={active.path} assets={workspace.assets} onNavigate={navigateFile} /></div>}</div>
+            <AnnotationsPanel key={`${workspaceSession}:${active.id}`} node={active} disabled={busy} expanded={annotationDrawer === active.id} onExpandedChange={expanded => setAnnotationDrawer(expanded ? active.id : null)} getQuote={selectedQuote} update={update => updateAnnotations(active.id, update)} onJump={page => updateNode(active.id, { page })} toggleRef={annotationToggle} />
+          </> : <div className="relations-panel">
             <section><h3>层级与颜色</h3><label>父节点<select aria-label="父节点" value={active.parentId || ""} onChange={e => updateNode(active.id, { parentId: e.target.value || null })}><option value="">无 · 根节点</option>{nodes.filter(validParent).map(n => <option key={n.id} value={n.id}>{n.title}</option>)}</select></label><div className="color-row"><span>分支颜色</span><button className={!active.color ? "selected" : ""} onClick={() => updateNode(active.id, { color: null })}>继承</button>{palette.map(c => <button key={c} aria-label={`分支颜色 ${c}`} aria-pressed={active.color === c} className="color-swatch" style={{ backgroundColor: c }} onClick={() => updateNode(active.id, { color: c })} />)}</div><p className="field-hint">子节点继承颜色，设置后可独立覆盖。</p><button className="full-button" onClick={() => addMarkdown(active.id)}><Icon name="plus" />添加子笔记</button></section>
             <section><h3>连接资料</h3><label>目标文件<select aria-label="关联目标" value={linkTarget} onChange={e => { setLinkTarget(e.target.value); setLinkPage(nodes.find(n => n.id === e.target.value)?.page || 1); }}><option value="">选择 Markdown 或 PDF</option>{nodes.filter(n => n.id !== active.id).map(n => <option key={n.id} value={n.id}>{n.kind === "pdf" ? "PDF" : "MD"} · {n.title}</option>)}</select></label>{nodes.find(n => n.id === linkTarget)?.kind === "pdf" && <label>引用页码<input aria-label="引用页码" type="number" min="1" value={linkPage} onChange={e => setLinkPage(Number(e.target.value))} /></label>}<label>关系名称<input aria-label="关系名称" placeholder="例如：参考、依据、待核对" value={linkLabel} onChange={e => setLinkLabel(e.target.value)} /></label><button className="primary full-button" disabled={!linkTarget || busy} onClick={addLink}><Icon name="link" />建立关联</button></section>
             <section><h3>已连接 · {activeLinks.length}</h3>{activeLinks.length === 0 && <p className="field-hint">还没有关联。</p>}{activeLinks.map(l => { const outgoing = l.source === active.id, target = nodes.find(n => n.id === (outgoing ? l.target : l.source)); return <div className="relation-row" key={l.id}><button onClick={() => selectNode(target!.id, outgoing ? l.targetPage : undefined)}><strong>{target?.title}</strong><span>{outgoing ? "引用 →" : "← 被引用"} {l.label}{l.targetPage ? ` · p.${l.targetPage}` : ""}</span></button><button aria-label={`删除关联 ${l.label}`} onClick={() => updateProject({ links: project.links.filter(x => x.id !== l.id) })}><Icon name="close" /></button></div>; })}</section><section><label>文档旁注<textarea aria-label="文档旁注" value={active.note} onChange={e => updateNode(active.id, { note: e.target.value })} placeholder="记录这份资料的用途或阅读线索…" /></label></section><button className="danger-text" onClick={removeNode}>从工程移除此节点</button>
-          </div>}<div className="reader-footer"><span>{active.kind === "markdown" ? `${(workspace.documents[active.id] || "").length} 字符` : `PDF · 第 ${active.page} 页`}</span><button onClick={() => setInspectorTab(inspectorTab === "relations" ? "content" : "relations")}>{inspectorTab === "relations" ? "返回文档" : "连接资料"}<Icon name="arrow" /></button></div>
+          </div>}
+          <div className="reader-footer">
+            <div className="reader-footer-meta">
+              {active.kind === "markdown" ? <span className="keep-together">{(workspace.documents[active.id] || "").length} 字符</span> : <span>PDF · <span className="keep-together">第 {active.page} 页</span></span>}
+              {active.annotations?.length ? <span className="keep-together">{active.annotations.length} 条批注</span> : null}
+            </div>
+            <button onClick={() => setInspectorTab(inspectorTab === "relations" ? "content" : "relations")}>{inspectorTab === "relations" ? "返回文档" : "连接资料"}<Icon name="arrow" /></button>
+          </div>
         </>}
         <PaneSeparator {...chrome.reader} />
       </aside>

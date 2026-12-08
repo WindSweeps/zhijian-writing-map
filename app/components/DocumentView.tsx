@@ -310,7 +310,9 @@ export function PDFReader({ file, page, onPageChange }: {
         <span className="pdf-page-count">/ {pageCount || "—"}</span>
       </form>
       <button type="button" className="pdf-page-button" onClick={() => stepPage(1)} disabled={!document || inputPage >= pageCount} aria-label="下一页">→</button>
-      {fileUrl && <a className="pdf-open-link" href={`${fileUrl}#page=${currentPage}`} target="_blank" rel="noopener noreferrer">{desktop ? "另存 PDF" : "单独打开"} ↗</a>}
+      {fileUrl && <a className="pdf-open-link" href={`${fileUrl}#page=${currentPage}`} target="_blank" rel="noopener noreferrer" aria-label={desktop ? "另存 PDF" : "单独打开 PDF"} title={desktop ? "另存 PDF" : "单独打开 PDF"}>
+        <span className="pdf-open-link-label">{desktop ? "另存 PDF" : "单独打开"}</span><span aria-hidden="true">↗</span>
+      </a>}
     </div>
     <div className="pdf-canvas-stage" ref={stageRef} aria-busy={loading || rendering}>
       {!file && <p className="doc-empty">未找到这份 PDF，请检查工程中的文件路径。</p>}

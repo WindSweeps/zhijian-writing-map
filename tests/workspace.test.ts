@@ -39,8 +39,37 @@ test("v2 roundtrip preserves exact UTF-8 Markdown, PDF bytes, metadata and linke
   assert.deepEqual(new Uint8Array(await output.get("references/paper.pdf")!.arrayBuffer()), pdfBytes);
   const reopened = await loadWorkspace(output);
   assert.deepEqual(reopened.project, workspace.project);
+  assert.ok(reopened.project.nodes.every(node => !Object.hasOwn(node, "annotations")));
+  assert.ok((JSON.parse(await output.get("workspace.json")!.text()) as Project).nodes.every(node => !Object.hasOwn(node, "annotations")));
   assert.equal(reopened.documents.note, markdown);
   assert.deepEqual(Object.keys(reopened.assets).sort(), ["assets/photo.png", "references/paper.pdf"]);
+});
+
+test("v2 rejects invalid annotations and omits empty annotation arrays", () => {
+  const project = projectWithNotes();
+  const annotation = { id: "a", body: "正文" };
+  const manifest = (nodeIndex: number, annotations: unknown) => ({
+    ...project,
+    nodes: project.nodes.map((node, index) => index === nodeIndex ? { ...node, annotations } : node),
+  });
+  assert.equal(Object.hasOwn(validateProject(manifest(0, [])).nodes[0], "annotations"), false);
+  assert.throws(() => validateProject(manifest(0, {})), /批注必须是数组/);
+  assert.throws(() => validateProject(manifest(0, [null])), /批注格式错误/);
+  assert.throws(() => validateProject(manifest(0, [annotation, annotation])), /批注 ID 重复/);
+  assert.throws(() => validateProject(manifest(0, [{ ...annotation, page: 1 }])), /只有 PDF 批注/);
+  for (const id of ["", " ", "a\nb", "a\u007fb", "a\u0085b", 1]) {
+    assert.throws(() => validateProject(manifest(0, [{ ...annotation, id }])), /批注 ID/);
+  }
+  for (const page of [0, -1, 1.25, "2", null, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.throws(() => validateProject(manifest(1, [{ ...annotation, page }])), /批注页码必须是正整数/);
+  }
+  for (const [patch, reason] of [
+    [{ body: null }, /批注正文/], [{ body: undefined }, /批注正文/],
+    [{ quote: 2 }, /批注摘录/], [{ createdAt: 2026 }, /批注创建时间/],
+    [{ collapsed: "false" }, /批注折叠状态/], [{ collapsed: null }, /批注折叠状态/],
+  ] as const) {
+    assert.throws(() => validateProject(manifest(1, [{ ...annotation, ...patch }])), reason);
+  }
 });
 
 test("folder discovery scans nested Markdown/PDF, derives titles and references with PDF page numbers", async () => {
@@ -264,6 +293,11 @@ class MemoryFile implements WorkspaceFileHandle {
 
 test("directory save writes manifest last, reads nested folders, and preserves unrelated files", async () => {
   const workspace = await loadWorkspace(new Map([["notes/a.md", textBlob("# A\n")], ["papers/a.pdf", pdf()]]));
+  const markdown = workspace.project.nodes.find(node => node.kind === "markdown")!;
+  const reference = workspace.project.nodes.find(node => node.kind === "pdf")!;
+  const createdAt = "2026-12-08T12:00:00.000Z";
+  markdown.annotations = [{ id: "comment", body: "查证 Markdown 描述。\n保留换行。", quote: "# A", collapsed: true, createdAt }];
+  reference.annotations = [{ id: "comment", body: "核对图表。", quote: "PDF 摘录", page: 2, collapsed: false, createdAt }, { id: "plain", body: "全文批注" }];
   const directory = new MemoryDirectory();
   directory.entries.set("unrelated.txt", new MemoryFile("unrelated.txt", textBlob("keep"), directory.writes, "unrelated.txt"));
   await saveDirectory(directory, workspace);
@@ -271,7 +305,8 @@ test("directory save writes manifest last, reads nested folders, and preserves u
   assert.equal(await (await directory.getFileHandle("unrelated.txt")).blob.text(), "keep");
   const reopened = await loadWorkspace(await readDirectory(directory));
   assert.deepEqual(reopened.project, workspace.project);
-  assert.equal(reopened.documents[workspace.project.nodes.find((node) => node.kind === "markdown")!.id], "# A\n");
+  assert.equal(reopened.documents[markdown.id], "# A\n");
+  assert.deepEqual(new Uint8Array(await reopened.assets[reference.path].arrayBuffer()), pdfBytes);
 });
 
 test("prevalidation prevents all writes for missing content and destination collisions", async () => {
