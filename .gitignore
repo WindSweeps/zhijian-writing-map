@@ -9,3 +9,7 @@ public/pdf-fonts/
 public/pdf-wasm/
 *.tsbuildinfo
 test-results/
+release/
+desktop/generated/
+desktop/icon.png
+desktop/icon.icns

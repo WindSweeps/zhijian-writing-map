@@ -1,0 +1,42 @@
+appId: io.github.windsweeps.zhijian
+productName: 枝间
+executableName: Zhijian
+artifactName: Zhijian-${version}-mac-${arch}.${ext}
+directories:
+  output: release
+  buildResources: desktop
+asar: true
+npmRebuild: false
+files:
+  - out/**/*
+  - desktop/**/*.cjs
+  - package.json
+  - '!node_modules/**/*'
+  - '!**/*.map'
+extraMetadata:
+  main: desktop/main.cjs
+mac:
+  category: public.app-category.productivity
+  icon: desktop/icon.icns
+  target:
+    - target: dmg
+      arch: [arm64]
+    - target: zip
+      arch: [arm64]
+  identity: '-'
+  hardenedRuntime: true
+  entitlements: desktop/entitlements.mac.plist
+  entitlementsInherit: desktop/entitlements.mac.plist
+  notarize: false
+dmg:
+  title: 枝间
+  iconTextSize: 12
+  contents:
+    - x: 130
+      y: 180
+      type: file
+    - x: 410
+      y: 180
+      type: link
+      path: /Applications
+publish: null

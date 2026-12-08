@@ -1,6 +1,6 @@
 import type { NextConfig } from "next";
 
-const isGitHubPages = process.env.GITHUB_ACTIONS === "true";
+const isGitHubPages = process.env.GITHUB_ACTIONS === "true" && process.env.DESKTOP_BUILD !== "1";
 
 const nextConfig: NextConfig = {
   output: "export",

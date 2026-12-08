@@ -1,23 +1,33 @@
 {
   "name": "zhijian-writing-map",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
+  "description": "枝间：连接 Markdown 与 PDF 的本地文件思维地图",
+  "author": "WindSweeps",
+  "main": "desktop/main.cjs",
   "scripts": {
     "dev": "node scripts/prepare-pdf.mjs && next dev",
     "build": "node scripts/prepare-pdf.mjs && next build",
     "test:browser": "node tests/browser-smoke.mjs",
-    "test": "node --experimental-strip-types --test tests/*.test.ts"
+    "test": "node --experimental-strip-types --test tests/*.test.ts",
+    "test:desktop-files": "node --experimental-strip-types --test tests/desktop-files.test.ts",
+    "test:desktop": "node tests/desktop-smoke.mjs",
+    "desktop:build": "DESKTOP_BUILD=1 node scripts/prepare-pdf.mjs && DESKTOP_BUILD=1 next build && node scripts/prepare-desktop-icon.mjs",
+    "desktop": "npm run desktop:build && electron .",
+    "dist:mac": "npm run desktop:build && node scripts/package-macos.mjs"
   },
-  "dependencies": {
+  "devDependencies": {
+    "electron": "45.1.0",
+    "electron-builder": "26.18.0",
+    "pnpm": "11.25.0",
+    "sharp": "0.34.5",
     "fflate": "0.8.2",
     "react-markdown": "10.1.0",
     "remark-gfm": "4.0.1",
     "pdfjs-dist": "5.4.296",
     "next": "16.2.6",
     "react": "19.2.6",
-    "react-dom": "19.2.6"
-  },
-  "devDependencies": {
+    "react-dom": "19.2.6",
     "@types/node": "22.19.19",
     "@types/react": "19.2.14",
     "@types/react-dom": "19.2.3",

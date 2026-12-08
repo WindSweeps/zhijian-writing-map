@@ -163,6 +163,8 @@ export function PDFReader({ file, page, onPageChange }: {
   const [renderError, setRenderError] = useState("");
   const [availableWidth, setAvailableWidth] = useState(0);
   const [pageInput, setPageInput] = useState(String(page));
+  const [desktop, setDesktop] = useState(false);
+  useEffect(() => setDesktop(Boolean(window.zhijianDesktop)), []);
   const fileUrl = useBlobUrl(file);
   // A newly selected file must never be clamped to the previous file's length.
   const document = loaded && loaded.file === file ? loaded.document : null;
@@ -308,7 +310,7 @@ export function PDFReader({ file, page, onPageChange }: {
         <span className="pdf-page-count">/ {pageCount || "—"}</span>
       </form>
       <button type="button" className="pdf-page-button" onClick={() => stepPage(1)} disabled={!document || inputPage >= pageCount} aria-label="下一页">→</button>
-      {fileUrl && <a className="pdf-open-link" href={`${fileUrl}#page=${currentPage}`} target="_blank" rel="noopener noreferrer">单独打开 ↗</a>}
+      {fileUrl && <a className="pdf-open-link" href={`${fileUrl}#page=${currentPage}`} target="_blank" rel="noopener noreferrer">{desktop ? "另存 PDF" : "单独打开"} ↗</a>}
     </div>
     <div className="pdf-canvas-stage" ref={stageRef} aria-busy={loading || rendering}>
       {!file && <p className="doc-empty">未找到这份 PDF，请检查工程中的文件路径。</p>}

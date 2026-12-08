@@ -8,12 +8,13 @@
 
 ## 功能
 
-- 三栏工作区：文件列表、关系图、阅读／编辑；小屏切换面板
+- 三栏工作区：拖动边条或用方向键调节左右栏宽，双击边条或按 Enter 恢复默认；小屏切换面板
+- 浅色和深色外观，外观与栏宽保存在当前浏览器或桌面应用
 - Markdown 源码编辑与预览：标题、表格、列表、本地图片和文件链接
 - PDF 内嵌阅读、翻页及指定页引用；保留 PDF 原始字节
 - 节点拖动、键盘移动、父子层级、分支颜色继承及下级覆盖
 - 显式关联、关系名称、双向引用列表和文档旁注
-- Map／线性阅读切换；自动整理布局和调整图间距
+- Map／线性阅读切换；拖动画布空白处平移，支持自动整理布局和调整图间距
 - 直接打开／保存本地工程文件夹，或导入／导出便携工程 ZIP
 - 缺失文件提示、非法工程校验、未保存修改提醒；不自动覆盖缺失正文
 
@@ -74,7 +75,52 @@ GitHub Actions 在 `main` 更新后运行存储测试、构建并部署 GitHub P
 npm install --no-save playwright
 npx playwright install chromium
 GITHUB_ACTIONS=true npm run build
-SMOKE_ARTIFACT_DIR=/tmp npm run test:browser
+SMOKE_ARTIFACT_DIR=./test-results npm run test:browser
 ```
 
 测试覆盖导入、编辑、PDF 页码跳转、关系与颜色、拖动、导出后重开、错误状态，以及宽屏／窄屏／200% 文字。可用 `PLAYWRIGHT_CHANNEL=chrome` 指定本机 Chrome。
+
+## macOS 桌面版
+
+桌面版把同一工作区及 PDF 阅读资源封装进 Electron，打开应用即可使用，不依赖 GitHub Pages 在线服务。工程仍使用普通的 `workspace.json + Markdown + PDF + 图片` 文件，可与网页版互换；默认不附带个人草稿。通过系统选择器打开或保存工程文件夹，也保留 ZIP 导入／导出。
+
+在 macOS 上安装依赖后，本地运行桌面窗口：
+
+```bash
+npm install
+npm run desktop
+```
+
+构建 Apple Silicon（M 系列芯片，arm64）安装包：
+
+```bash
+npm run dist:mac
+```
+
+构建先以 `DESKTOP_BUILD=1` 导出不含 GitHub Pages 路径前缀的静态网站，再生成 macOS 图标和安装包。签名与打包在系统临时目录中进行，避免同步目录的文件元数据干扰签名。通过应用签名、DMG、ZIP 和复制校验后，安装包写入 `release/`：
+
+- `Zhijian-<版本>-mac-arm64.dmg`：打开后将 `Zhijian.app` 拖入“应用程序”
+- `Zhijian-<版本>-mac-arm64.zip`：解压得到 `Zhijian.app`
+
+`Zhijian.app` 的显示名称为“枝间”。打包日志和未压缩应用保留在本次系统临时目录；构建结束会输出实际路径及可直接运行的窗口测试命令。临时目录不作为长期安装位置，请通过 DMG 或 ZIP 安装应用。
+
+默认配置只构建 arm64；不提供已验证的 Intel 版本。打包只包含桌面启动代码、静态网站及 Electron 运行时，Next.js 等开发依赖不作为应用运行时打包。PDF worker、字体、CMap 和解码器包含在应用中；Markdown 主动引用的远程图片和外链仍需要网络。
+
+当前 Demo 使用本地 ad-hoc 签名，没有 Apple Developer ID 签名或 Apple 公证，不通过 App Store 分发。其他 Mac 的 Gatekeeper 可能拦截；应确认来源后按 macOS 的安全提示处理。正式对外分发前需配置自己的 Developer ID 并完成公证；构建不会自动发布安装包，也不会读取签名账号凭据。
+
+安装包和生成图标不提交到 Git；图标源文件为 `desktop/icon.svg`，沿用网页的绿色连线方块标识。运行 `node scripts/prepare-desktop-icon.mjs` 可单独生成图标；脚本会验证 PNG 尺寸和 ICNS 文件头，失败时退出而不使用替代图标。
+
+桌面文件读写测试与窗口回归测试：
+
+```bash
+npm run test:desktop-files
+npm install --no-save playwright
+npm run desktop:build
+npm run test:desktop
+```
+
+窗口测试会启动真实 Electron 窗口，用临时目录中的合成文档验证文件读写、PDF、原生菜单及未保存关闭保护，并输出截图。已打包应用也可用同一测试验证；将下面路径替换为打包结束输出的实际应用路径：
+
+```bash
+PACKAGED_APP_EXECUTABLE="/实际临时构建目录/output/mac-arm64/Zhijian.app/Contents/MacOS/Zhijian" npm run test:desktop
+```
