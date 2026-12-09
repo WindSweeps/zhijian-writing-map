@@ -1,4 +1,19 @@
 /** Portable project storage. Documents stay as Markdown; PDF bytes are never rewritten. */
+import remarkGfm from "remark-gfm";
+import remarkMath from "remark-math";
+import remarkParse from "remark-parse";
+import { unified } from "unified";
+import { buildCitationIndex, normalizeCiteKey, parseCitationTarget } from "./citations.ts";
+
+export type ProjectBibliography = {
+  authors?: string;
+  year?: string;
+  venue?: string;
+  doi?: string;
+  url?: string;
+  sourceFile?: string;
+};
+
 export type ProjectAnnotation = {
   id: string;
   quote?: string;
@@ -19,6 +34,8 @@ export type ProjectNode = {
   page: number;
   note: string;
   annotations?: ProjectAnnotation[];
+  citeKey?: string;
+  bib?: ProjectBibliography;
 };
 
 export type ProjectLink = { id: string; source: string; target: string; targetPage?: number; label: string };
@@ -138,10 +155,27 @@ function validateAnnotations(value: unknown, kind: ProjectNode["kind"]): Project
   });
 }
 
+const bibliographyFields = ["authors", "year", "venue", "doi", "url", "sourceFile"] as const;
+
+function validateBibliography(value: unknown): ProjectBibliography {
+  if (!record(value) || ![Object.prototype, null].includes(Object.getPrototypeOf(value))) {
+    throw new Error("文献 bib 必须是普通对象");
+  }
+  for (const key of Reflect.ownKeys(value)) {
+    if (!bibliographyFields.some((field) => field === key)) throw new Error(`文献 bib 字段无效：${String(key)}`);
+  }
+  const bib: ProjectBibliography = {};
+  for (const key of bibliographyFields) {
+    if (own(value, key)) bib[key] = requireString(value[key], `文献 bib.${key}`);
+  }
+  return bib;
+}
+
 export function validateProject(value: unknown): Project {
   if (!record(value) || value.format !== "zhijian" || value.version !== 2) throw new Error("workspace.json 格式不受支持（需要枝间 v2 工程）");
   if (!Array.isArray(value.nodes) || !Array.isArray(value.links)) throw new Error("工程缺少 nodes 或 links 数组");
   const ids = new Set<string>();
+  const citeKeys = new Set<string>();
   const nodes = value.nodes.map((item, index): ProjectNode => {
     if (!record(item)) throw new Error(`第 ${index + 1} 个节点格式错误`);
     const id = requireId(item.id, "节点 ID");
@@ -155,7 +189,17 @@ export function validateProject(value: unknown): Project {
     if (color !== null && !/^#[0-9a-f]{6}$/i.test(color)) throw new Error(`分支颜色无效：${id}`);
     if (!record(item.position) || typeof item.position.x !== "number" || typeof item.position.y !== "number" || !Number.isFinite(item.position.x) || !Number.isFinite(item.position.y)) throw new Error(`节点坐标无效：${id}`);
     const annotations = item.annotations === undefined ? undefined : validateAnnotations(item.annotations, item.kind);
-    return { id, title: requireString(item.title, "节点标题"), kind: item.kind, path, parentId, color, position: { x: item.position.x, y: item.position.y }, page: requirePage(item.page, "PDF 页码"), note: requireString(item.note, "节点旁注"), ...(annotations?.length ? { annotations } : {}) };
+    const node: ProjectNode = { id, title: requireString(item.title, "节点标题"), kind: item.kind, path, parentId, color, position: { x: item.position.x, y: item.position.y }, page: requirePage(item.page, "PDF 页码"), note: requireString(item.note, "节点旁注"), ...(annotations?.length ? { annotations } : {}) };
+    if (item.citeKey !== undefined) {
+      const citeKey = requireId(item.citeKey, "引用键 citeKey");
+      if (/\p{Cc}/u.test(citeKey)) throw new Error("引用键 citeKey 不能包含控制字符");
+      const normalized = normalizeCiteKey(citeKey);
+      if (citeKeys.has(normalized)) throw new Error(`引用键 citeKey 重复：${citeKey}`);
+      citeKeys.add(normalized);
+      node.citeKey = citeKey;
+    }
+    if (item.bib !== undefined) node.bib = validateBibliography(item.bib);
+    return node;
   });
   if (value.resources !== undefined && !Array.isArray(value.resources)) throw new Error("工程 resources 必须是文件路径数组");
   const resources = (value.resources ?? []).map((path: unknown) => safePath(requireString(path, "资源路径")));
@@ -174,6 +218,7 @@ export function validateProject(value: unknown): Project {
     for (const id of chain) checked.add(id);
   }
   const linkIds = new Set<string>();
+  const nodeById = new Map(nodes.map((node) => [node.id, node]));
   const links = value.links.map((item): ProjectLink => {
     if (!record(item)) throw new Error("连线格式错误");
     const id = requireId(item.id, "连线 ID");
@@ -185,7 +230,7 @@ export function validateProject(value: unknown): Project {
     const link: ProjectLink = { id, source, target, label: requireString(item.label, "连线说明") };
     if (item.targetPage !== undefined) {
       link.targetPage = requirePage(item.targetPage, "引用页码");
-      if (nodes.find((node) => node.id === target)?.kind !== "pdf") throw new Error(`只有 PDF 引用可以指定页码：${id}`);
+      if (nodeById.get(target)?.kind !== "pdf") throw new Error(`只有 PDF 引用可以指定页码：${id}`);
     }
     return link;
   });
@@ -193,15 +238,29 @@ export function validateProject(value: unknown): Project {
   return { format: "zhijian", version: 2, title: requireString(value.title, "工程标题"), nodes, links, resources, view: { mode: value.view.mode, zoom: value.view.zoom }, sideNote: requireString(value.sideNote, "工程旁注") };
 }
 
+const markdownParser = unified().use(remarkParse).use(remarkGfm).use(remarkMath).freeze();
+type MarkdownNode = ReturnType<typeof markdownParser.parse>["children"][number];
+
 function markdownTargets(body: string): string[] {
-  const source = body.replace(/^\s*(```+|~~~+)[\s\S]*?^\s*\1\s*$/gm, "").replace(/`[^`\n]*`/g, "");
-  const targets: string[] = [];
-  const inline = /\]\(\s*(?:<([^>\n]+)>|((?:\\.|[^()\s]|\([^)]*\))+))/g;
-  const reference = /^\s{0,3}\[[^\]\n]+\]:\s*(?:<([^>\n]+)>|(\S+))/gm;
-  const html = /<(?:img|a|source)\b[^>]*?\b(?:src|href)\s*=\s*["']([^"']+)["'][^>]*>/gi;
-  for (const pattern of [inline, reference]) for (const match of source.matchAll(pattern)) targets.push(match[1] ?? match[2]);
-  for (const match of source.matchAll(html)) targets.push(match[1]);
-  return targets;
+  const tree = markdownParser.parse(body);
+  const definitions = new Map<string, string>();
+  const references: (string | { identifier: string })[] = [];
+  // The parser normalizes CommonMark identifiers. The first definition wins.
+  function visit(node: MarkdownNode | ReturnType<typeof markdownParser.parse>) {
+    if (node.type === "definition") {
+      if (!definitions.has(node.identifier)) definitions.set(node.identifier, node.url);
+    } else if (node.type === "link" || node.type === "image") {
+      references.push(node.url);
+    } else if (node.type === "linkReference" || node.type === "imageReference") {
+      references.push({ identifier: node.identifier });
+    }
+    if ("children" in node) for (const child of node.children) visit(child);
+  }
+  visit(tree);
+  return references.flatMap(reference => {
+    const url = typeof reference === "string" ? reference : definitions.get(reference.identifier);
+    return url === undefined ? [] : [url];
+  });
 }
 
 function resolveTarget(documentPath: string, destination: string): { path: string; page?: number } | null {
@@ -339,20 +398,34 @@ export async function loadWorkspace(files: Map<string, File | Blob>, title?: str
     else warn(`缺少配图：${path}`);
   }
   const byPath = new Map(workspace.project.nodes.map((node) => [node.path, node]));
-  while (pending.length) {
-    const document = pending.shift()!;
+  const citations = buildCitationIndex(workspace.project.nodes);
+  const discoveredLinks = new Set<string>();
+  for (const document of pending) {
     if (visited.has(document.path)) continue;
     visited.add(document.path);
     for (const destination of markdownTargets(document.text)) {
       let target: ReturnType<typeof resolveTarget>;
-      try { target = resolveTarget(document.path, destination); } catch (error) { warn((error as Error).message); continue; }
+      if (/^cite:/i.test(destination)) {
+        const citation = parseCitationTarget(destination);
+        if (!citation) continue;
+        const node = citations.resolve(citation.citeKey);
+        if (!node || !files.has(node.path)) continue;
+        target = { path: node.path, page: citation.page };
+      } else {
+        try { target = resolveTarget(document.path, destination); } catch (error) { warn((error as Error).message); continue; }
+      }
       if (!target) continue;
       const file = files.get(target.path);
       if (!file) { warn(`引用文件不存在：${document.path} → ${target.path}`); continue; }
       const node = byPath.get(target.path);
       if (!node || node.kind === "pdf") workspace.assets[target.path] = file;
-      if (discovering && document.nodeId && node && node.id !== document.nodeId && !workspace.project.links.some((link) => link.source === document.nodeId && link.target === node.id && link.targetPage === (node.kind === "pdf" ? target.page : undefined))) {
-        workspace.project.links.push({ id: `link-${workspace.project.links.length + 1}`, source: document.nodeId, target: node.id, label: node.kind === "pdf" ? "参考资料" : "关联笔记", ...(node.kind === "pdf" && target.page ? { targetPage: target.page } : {}) });
+      if (discovering && document.nodeId && node && node.id !== document.nodeId) {
+        const page = node.kind === "pdf" ? target.page : undefined;
+        const key = JSON.stringify([document.nodeId, node.id, page]);
+        if (!discoveredLinks.has(key)) {
+          discoveredLinks.add(key);
+          workspace.project.links.push({ id: `link-${workspace.project.links.length + 1}`, source: document.nodeId, target: node.id, label: node.kind === "pdf" ? "参考资料" : "关联笔记", ...(page ? { targetPage: page } : {}) });
+        }
       }
       if (!node && markdownPath(target.path) && !visited.has(target.path)) {
         try { pending.push({ path: target.path, text: await readMarkdown(file) }); } catch { warn(`无法读取引用文件：${target.path}`); }
@@ -365,9 +438,9 @@ export async function loadWorkspace(files: Map<string, File | Blob>, title?: str
   return workspace;
 }
 
-export async function serializeWorkspace(workspace: Workspace): Promise<Map<string, Blob>> {
+export function workspaceFileContents(workspace: Workspace): Map<string, string | Blob> {
   const project = validateProject(workspace.project);
-  const files = new Map<string, Blob>();
+  const files = new Map<string, string | Blob>();
   const nodePaths = new Map(project.nodes.map((node) => [node.path, node]));
   for (const path of project.resources ?? []) if (!own(workspace.assets, path)) throw new Error(`缺少资源，未执行保存：${path}`);
   for (const [path, blob] of Object.entries(workspace.assets)) {
@@ -380,14 +453,20 @@ export async function serializeWorkspace(workspace: Workspace): Promise<Map<stri
   for (const node of project.nodes) {
     if (node.kind === "markdown") {
       if (!own(workspace.documents, node.id) || typeof workspace.documents[node.id] !== "string") throw new Error(`缺少正文，未执行保存：${node.path}`);
-      files.set(node.path, new Blob([workspace.documents[node.id]], { type: "text/markdown;charset=utf-8" }));
+      files.set(node.path, workspace.documents[node.id]);
     } else if (!files.has(node.path)) throw new Error(`缺少 PDF，未执行保存：${node.path}`);
   }
   project.resources = Object.keys(workspace.assets).filter((path) => !nodePaths.has(path));
   validateProject(project);
-  files.set(MANIFEST, new Blob([`${JSON.stringify(project, null, 2)}\n`], { type: "application/json;charset=utf-8" }));
+  files.set(MANIFEST, `${JSON.stringify(project, null, 2)}\n`);
   ensureDistinctPaths(files.keys());
   return files;
+}
+
+export async function serializeWorkspace(workspace: Workspace): Promise<Map<string, Blob>> {
+  return new Map([...workspaceFileContents(workspace)].map(([path, contents]) => [path,
+    typeof contents === "string" ? new Blob([contents], { type: path === MANIFEST ? "application/json;charset=utf-8" : "text/markdown;charset=utf-8" }) : contents,
+  ]));
 }
 
 export async function readDirectory(handle: WorkspaceDirectoryHandle): Promise<Map<string, Blob>> {

@@ -78,6 +78,15 @@ async function pdfReady(pageNumber) {
 const drawer = () => page.locator(".annotations-drawer");
 const drawerToggle = () => drawer().locator(".annotations-toggle");
 const annotationCards = () => drawer().locator(".annotation-list .annotation-card");
+async function settleAnimations(locator) {
+  await locator.evaluate(element => new Promise(resolve => {
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        Promise.all(element.getAnimations({ subtree: true }).map(animation => animation.finished.catch(() => {}))).then(resolve);
+      });
+    });
+  }));
+}
 async function addAnnotation(body, { quote, pdfPage } = {}) {
   await drawer().getByRole("button", { name: "新建批注", exact: true }).click();
   const draft = drawer().getByRole("form", { name: "新建批注表单" });
@@ -700,7 +709,11 @@ try {
           for (const enlarged of [false, true]) {
             await page.evaluate(enlarged => { document.documentElement.style.fontSize = enlarged ? "32px" : ""; }, enlarged);
             for (const expanded of [false, true]) {
-              if ((await drawerToggle().getAttribute("aria-expanded") === "true") !== expanded) await drawerToggle().click();
+              if ((await drawerToggle().getAttribute("aria-expanded") === "true") !== expanded) {
+                await drawerToggle().click();
+                await drawer().locator(".annotations-scroll").waitFor({ state: expanded ? "visible" : "hidden" });
+                await settleAnimations(drawer());
+              }
               if (expanded) await drawer().locator(".annotations-scroll").evaluate(element => { element.scrollTop = 0; });
               await page.mouse.move(0, 0);
               const name = `annotations-${theme}-${kind}-${width}-${expanded ? "open" : "closed"}${enlarged ? "-text200" : ""}`;
@@ -735,7 +748,242 @@ try {
       else assert.equal(await drawer().evaluate(element => getComputedStyle(element).backgroundImage), "none");
       await annotationContrast(`annotations-${feature}`);
     }
+    await cdp.send("Emulation.setEmulatedMedia", { features: [] });
     await cdp.detach();
+  });
+  await check("Apple interaction feel: segmented thumbs, interruptible drawers, drag lift, cross-gap separators and motion gating", async () => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.evaluate(() => { document.documentElement.style.fontSize = ""; });
+    await page.getByRole("button", { name: "切换深浅外观", exact: true }).click();
+    await fileSelect("Research note");
+    await page.getByRole("button", { name: "源码", exact: true }).click();
+
+    // 1) CSS hover gating, zero ease-in, zero transition: all
+    const cssAudit = await page.evaluate(() => {
+      const bareHover = [];
+      const badTiming = [];
+      function walk(rules, inFineHover) {
+        for (const rule of rules) {
+          if (rule.type === CSSRule.MEDIA_RULE) {
+            const text = rule.conditionText || rule.media?.mediaText || "";
+            walk(rule.cssRules, inFineHover || (text.includes("hover: hover") && text.includes("pointer: fine")));
+          } else if ("cssRules" in rule && rule.cssRules) {
+            walk(rule.cssRules, inFineHover);
+          } else if (rule.type === CSSRule.STYLE_RULE) {
+            if (rule.selectorText.includes(":hover") && !inFineHover) bareHover.push(rule.selectorText);
+            const transition = rule.style.getPropertyValue("transition");
+            const prop = rule.style.getPropertyValue("transition-property");
+            if (prop === "all" || /\ball\b/.test(transition) || /\bease-in\b(?!-out)/.test(transition)) {
+              badTiming.push({ selector: rule.selectorText, transition, prop });
+            }
+          }
+        }
+      }
+      for (const sheet of document.styleSheets) {
+        try { walk(sheet.cssRules, false); } catch { /* skip cross-origin if any */ }
+      }
+      return { bareHover, badTiming };
+    });
+    assert.deepEqual(cssAudit.bareHover, [], "all :hover rules must be gated behind @media (hover: hover) and (pointer: fine)");
+    assert.deepEqual(cssAudit.badTiming, [], "no transition: all or ease-in rules allowed");
+
+    // 2) Segmented control sliding thumb tracking (100%, count change, 200% text, mobile tabs)
+    async function assertThumbAligned(locator, label) {
+      await locator.evaluate(container => new Promise(resolve => {
+        const checkReady = () => {
+          if (container.dataset.measured === "true" && container.dataset.ready === "true") resolve();
+          else requestAnimationFrame(checkReady);
+        };
+        requestAnimationFrame(checkReady);
+      }));
+      await settleAnimations(locator);
+      const metrics = await locator.evaluate(container => {
+        const thumb = container.querySelector(":scope > .segment-thumb");
+        const active = container.querySelector('button[aria-pressed="true"]');
+        const thumbBox = thumb.getBoundingClientRect();
+        const activeBox = active.getBoundingClientRect();
+        return {
+          tag: thumb.tagName,
+          ariaHidden: thumb.getAttribute("aria-hidden"),
+          measured: container.dataset.measured,
+          ready: container.dataset.ready,
+          dx: Math.abs(thumbBox.x - activeBox.x),
+          dy: Math.abs(thumbBox.y - activeBox.y),
+          dw: Math.abs(thumbBox.width - activeBox.width),
+          dh: Math.abs(thumbBox.height - activeBox.height),
+        };
+      });
+      assert.equal(metrics.tag, "SPAN", `${label}: thumb must not be a button`);
+      assert.equal(metrics.ariaHidden, "true", `${label}: thumb must be aria-hidden`);
+      assert.equal(metrics.measured, "true", `${label}: thumb measured`);
+      assert.equal(metrics.ready, "true", `${label}: thumb ready`);
+      assert.ok(metrics.dx <= 2 && metrics.dy <= 2 && metrics.dw <= 2 && metrics.dh <= 2, `${label}: thumb misaligned ${JSON.stringify(metrics)}`);
+    }
+    const viewTabs = page.locator(".view-tabs");
+    const readerSeg0 = page.locator(".reader-tabs .reader-segments").nth(0);
+    const readerSeg1 = page.locator(".reader-tabs .reader-segments").nth(1);
+    const mobileTabs = page.locator(".mobile-tabs");
+    await assertThumbAligned(viewTabs, "view-tabs map");
+    await assertThumbAligned(readerSeg0, "reader content/relations");
+    await assertThumbAligned(readerSeg1, "reader source/preview");
+    await page.locator(".reader-tabs").getByRole("button", { name: /^关联/ }).click();
+    await assertThumbAligned(readerSeg0, "reader relations active");
+    await page.getByLabel("关联目标").selectOption("Related note");
+    await page.getByLabel("关系名称").fill("Feel check link");
+    await page.getByRole("button", { name: "建立关联", exact: true }).click();
+    await assertThumbAligned(readerSeg0, "reader relations after count change");
+    const beforeEnlargedHeight = await viewTabs.locator("> .segment-thumb").evaluate(el => el.getBoundingClientRect().height);
+    await page.evaluate(() => { document.documentElement.style.fontSize = "32px"; });
+    await page.waitForFunction(prev => {
+      const vt = document.querySelector(".view-tabs");
+      const thumb = vt?.querySelector(":scope > .segment-thumb");
+      return thumb && thumb.getBoundingClientRect().height > prev + 4 && vt.dataset.ready === "true";
+    }, beforeEnlargedHeight);
+    await assertThumbAligned(viewTabs, "view-tabs 200%");
+    await assertThumbAligned(readerSeg0, "reader relations 200%");
+    await page.evaluate(() => { document.documentElement.style.fontSize = ""; });
+    await page.setViewportSize({ width: 390, height: 900 });
+    await assertThumbAligned(mobileTabs, "mobile-tabs 390px");
+    await page.getByRole("button", { name: "文件", exact: true }).click();
+    await assertThumbAligned(mobileTabs, "mobile-tabs files active");
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.waitForFunction(prev => {
+      const vt = document.querySelector(".view-tabs");
+      const thumb = vt?.querySelector(":scope > .segment-thumb");
+      return thumb && Math.abs(thumb.getBoundingClientRect().height - prev) <= 2 && vt.dataset.ready === "true";
+    }, beforeEnlargedHeight);
+    await page.locator(".reader-tabs").getByRole("button", { name: "内容", exact: true }).click();
+
+    // 3) Cross-gap separator hit-testing & file search clear button
+    const sepHits = await page.evaluate(() => {
+      const files = document.querySelector(".file-sidebar").getBoundingClientRect();
+      const map = document.querySelector(".map-panel").getBoundingClientRect();
+      const reader = document.querySelector(".document-panel").getBoundingClientRect();
+      const leftGapX = (files.right + map.left) / 2;
+      const rightGapX = (map.right + reader.left) / 2;
+      const midY = map.top + map.height / 2;
+      const leftEl = document.elementFromPoint(leftGapX, midY);
+      const rightEl = document.elementFromPoint(rightGapX, midY);
+      return {
+        leftIsSep: leftEl?.matches(".pane-separator.files") ?? false,
+        leftCursor: leftEl ? getComputedStyle(leftEl).cursor : "",
+        rightIsSep: rightEl?.matches(".pane-separator.reader") ?? false,
+        rightCursor: rightEl ? getComputedStyle(rightEl).cursor : "",
+      };
+    });
+    assert.deepEqual(sepHits, { leftIsSep: true, leftCursor: "col-resize", rightIsSep: true, rightCursor: "col-resize" }, "separators must catch pointer hits in the 8px gap");
+
+    await page.getByLabel("搜索文件").fill("Research");
+    await page.getByRole("button", { name: "清空搜索", exact: true }).click();
+    assert.equal(await page.getByLabel("搜索文件").inputValue(), "");
+    assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("aria-label")), "搜索文件");
+
+    // 4) Interruptible two-level collapsible annotations (~30% mid-transition reversal + rapid toggle)
+    if (await drawerToggle().getAttribute("aria-expanded") === "true") {
+      await drawerToggle().click();
+      await drawer().locator(".annotations-scroll").waitFor({ state: "hidden" });
+      await settleAnimations(drawer());
+    }
+    await drawerToggle().click();
+    await page.waitForTimeout(60);
+    await drawerToggle().click();
+    assert.equal(await drawerToggle().getAttribute("aria-expanded"), "false");
+    await drawer().locator(".annotations-scroll").waitFor({ state: "hidden" });
+    await settleAnimations(drawer());
+    const closedDrawer = await drawer().evaluate(el => ({
+      drawerHeight: el.getBoundingClientRect().height,
+      headingHeight: el.firstElementChild.getBoundingClientRect().height,
+      inert: el.querySelector(".annotations-scroll").inert,
+    }));
+    assert.ok(closedDrawer.drawerHeight <= closedDrawer.headingHeight + 2 && closedDrawer.inert === true, `interrupted drawer close failed: ${JSON.stringify(closedDrawer)}`);
+
+    for (let i = 0; i < 5; i++) await drawerToggle().click();
+    assert.equal(await drawerToggle().getAttribute("aria-expanded"), "true");
+    await drawer().locator(".annotations-scroll").waitFor({ state: "visible" });
+    await settleAnimations(drawer());
+    const openDrawer = await drawer().evaluate(el => ({
+      scrollHeight: el.querySelector(".annotations-scroll").clientHeight,
+      inert: el.querySelector(".annotations-scroll").inert,
+    }));
+    assert.ok(openDrawer.scrollHeight >= 40 && openDrawer.inert === false, `rapid drawer toggle failed: ${JSON.stringify(openDrawer)}`);
+
+    const firstCard = annotationCards().first();
+    const firstToggle = firstCard.locator(".annotation-card-toggle");
+    if (await firstToggle.getAttribute("aria-expanded") === "false") {
+      await firstToggle.click();
+      await settleAnimations(firstCard);
+    }
+    await firstToggle.click();
+    await page.waitForTimeout(60);
+    await firstToggle.click();
+    assert.equal(await firstToggle.getAttribute("aria-expanded"), "true");
+    await settleAnimations(firstCard);
+    assert.equal(await firstCard.locator(".annotation-collapse").evaluate(el => el.inert), false);
+    assert.equal(await firstCard.getByLabel("批注正文").isVisible(), true);
+
+    for (let i = 0; i < 5; i++) await firstToggle.click();
+    assert.equal(await firstToggle.getAttribute("aria-expanded"), "false");
+    await firstCard.getByLabel("批注正文").waitFor({ state: "hidden" });
+    await settleAnimations(firstCard);
+    const collapsedCard = await firstCard.evaluate(el => ({
+      inert: el.querySelector(".annotation-collapse").inert,
+      leakedFocus: el.querySelector(".annotation-collapse").contains(document.activeElement),
+    }));
+    assert.deepEqual(collapsedCard, { inert: true, leakedFocus: false });
+
+    // 5) Map node drag physics: lifts upward with scale > 1 without dropping back to 0px
+    const handle = page.getByRole("button", { name: "移动 Research note", exact: true });
+    const card = page.locator(".map-node").filter({ has: handle });
+    const box = await handle.boundingBox();
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(box.x + box.width / 2 + 12, box.y + box.height / 2 + 8, { steps: 3 });
+    await settleAnimations(card);
+    const dragTransform = await card.evaluate(el => {
+      const style = getComputedStyle(el);
+      const matrix = new DOMMatrixReadOnly(style.transform === "none" ? undefined : style.transform);
+      return { scaleX: matrix.a, translateY: matrix.m42, zIndex: style.zIndex, transitionProperty: style.transitionProperty };
+    });
+    await page.mouse.up();
+    await settleAnimations(card);
+    assert.ok(dragTransform.scaleX > 1.01 && dragTransform.translateY <= -2, `dragged map node should lift instead of sinking: ${JSON.stringify(dragTransform)}`);
+    assert.equal(dragTransform.zIndex, "4");
+    assert.doesNotMatch(dragTransform.transitionProperty, /\bleft\b|\btop\b|\bborder-top-color\b/);
+
+    // 6) prefers-reduced-motion: 0s transitions, no drag/hover transforms, fallback segment highlight (incl. hover)
+    const motionCdp = await context.newCDPSession(page);
+    await motionCdp.send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
+    const activeTab = page.locator('.view-tabs button[aria-pressed="true"]');
+    const reducedState = await page.evaluate(() => {
+      const thumb = document.querySelector(".view-tabs > .segment-thumb");
+      const activeBtn = document.querySelector('.view-tabs button[aria-pressed="true"]');
+      const node = document.querySelector(".map-node");
+      const drawerEl = document.querySelector(".annotations-drawer");
+      return {
+        drawerDuration: getComputedStyle(drawerEl).transitionDuration,
+        nodeDuration: getComputedStyle(node).transitionDuration,
+        buttonDuration: getComputedStyle(activeBtn).transitionDuration,
+        thumbDisplay: getComputedStyle(thumb).display,
+        activeBg: getComputedStyle(activeBtn).backgroundColor,
+        activeBorder: getComputedStyle(activeBtn).borderTopColor,
+      };
+    });
+    assert.equal(reducedState.drawerDuration, "0s");
+    assert.equal(reducedState.nodeDuration, "0s");
+    assert.equal(reducedState.buttonDuration, "0s");
+    assert.equal(reducedState.thumbDisplay, "none");
+    assert.notEqual(reducedState.activeBg, "rgba(0, 0, 0, 0)");
+    assert.notEqual(reducedState.activeBorder, "rgba(0, 0, 0, 0)");
+    await activeTab.hover();
+    const hoveredReduced = await activeTab.evaluate(button => ({
+      bg: getComputedStyle(button).backgroundColor,
+      border: getComputedStyle(button).borderTopColor,
+    }));
+    assert.equal(hoveredReduced.bg, reducedState.activeBg, "reduced-motion active segment must keep highlight background on hover");
+    assert.equal(hoveredReduced.border, reducedState.activeBorder, "reduced-motion active segment must keep highlight border on hover");
+    await page.mouse.move(0, 0);
+    await motionCdp.send("Emulation.setEmulatedMedia", { features: [] });
+    await motionCdp.detach();
   });
   assert.deepEqual(report.pageErrors, [], "browser runtime errors");
   assert.deepEqual(report.consoleErrors, [], "browser console errors");

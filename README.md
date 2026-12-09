@@ -10,7 +10,7 @@
 
 - 三栏工作区：拖动边条或用方向键调节左右栏宽，双击边条或按 Enter 恢复默认；小屏切换面板
 - 浅色和深色外观，外观与栏宽保存在当前浏览器或桌面应用
-- Markdown 源码编辑与预览：标题、表格、列表、本地图片和文件链接
+- Markdown 源码编辑与预览：标题、表格、列表、本地图片和文件链接，以及离线行内与块级数学公式
 - PDF 内嵌阅读、翻页及指定页引用；保留 PDF 原始字节
 - 节点拖动、键盘移动、父子层级、分支颜色继承及下级覆盖
 - 显式关联、关系名称、双向引用列表和文档旁注
@@ -29,6 +29,8 @@
 没有 `workspace.json` 的文件夹会自动发现 Markdown／PDF，并从 Markdown 相对链接建立初始关联。存在清单时以清单中的节点与关系为准。
 
 Markdown 中可直接写文件链接，例如 `[资料第 3 页](../sources/reference.pdf#page=3)`；图片使用 `![图](../assets/image.png)`。链接路径相对当前 Markdown 文件，`/assets/image.png` 相对工程根目录。
+
+用 `$...$` 写行内公式，用独占一行的 `$$` 包围块级公式。文献节点支持在 `workspace.json` 中填写 `citeKey` 和 `bib`，然后在正文使用 `[文献第 3 页](cite:Study2026#page=3)`。PDF 阅读区会显示文献键、作者、年份、期刊和 DOI。在自动发现文件的工作区中，命中的引用也会出现在地图及双向关联列表。
 
 ## 本地工作区格式
 
@@ -67,6 +69,14 @@ npm run dev
 npm test
 npm run build
 ```
+
+通过本地预览服务打开已有工作区时，先运行 `npm run build`，再指定授权文件夹。
+
+```bash
+npm run serve:local -- --workspace "/path/to/workspace"
+```
+
+打开终端输出的 `http://127.0.0.1:4173/?localWorkspace=1`。服务只监听本机，点击“保存”会写入变更的文件。文件夹也可通过 `ZHIJIAN_WORKSPACE_DIR` 指定，端口可通过 `--port` 或 `PORT` 指定。浏览普通首页会打开空白工作区。
 
 GitHub Actions 在 `main` 更新后运行存储测试、构建并部署 GitHub Pages。构建会复制 PDF.js worker、字体、CMap 和 WASM 到静态资源目录；这些生成文件不提交到仓库。
 
