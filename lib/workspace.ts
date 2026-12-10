@@ -14,6 +14,12 @@ export type ProjectBibliography = {
   sourceFile?: string;
 };
 
+export type ProjectAnnotationReply = {
+  id: string;
+  body: string;
+  createdAt?: string;
+};
+
 export type ProjectAnnotation = {
   id: string;
   quote?: string;
@@ -21,6 +27,7 @@ export type ProjectAnnotation = {
   page?: number;
   collapsed?: boolean;
   createdAt?: string;
+  replies?: ProjectAnnotationReply[];
 };
 
 export type ProjectNode = {
@@ -38,7 +45,7 @@ export type ProjectNode = {
   bib?: ProjectBibliography;
 };
 
-export type ProjectLink = { id: string; source: string; target: string; targetPage?: number; label: string };
+export type ProjectLink = { id: string; source: string; target: string; targetPage?: number; label: string; labelPosition?: number };
 export type Project = {
   format: "zhijian";
   version: 2;
@@ -131,6 +138,30 @@ function requirePage(value: unknown, label: string): number {
   return value;
 }
 
+const annotationReplyFields = ["id", "body", "createdAt"] as const;
+
+function validateAnnotationReplies(value: unknown): ProjectAnnotationReply[] {
+  if (!Array.isArray(value)) throw new Error("批注回应必须是数组");
+  const ids = new Set<string>();
+  return Array.from(value, (item): ProjectAnnotationReply => {
+    if (!record(item) || ![Object.prototype, null].includes(Object.getPrototypeOf(item))) {
+      throw new Error("批注回应格式错误");
+    }
+    for (const key of Reflect.ownKeys(item)) {
+      if (!annotationReplyFields.some((field) => field === key)) throw new Error(`批注回应字段无效：${String(key)}`);
+    }
+    const id = requireId(item.id, "批注回应 ID");
+    if (/\p{Cc}/u.test(id)) throw new Error("批注回应 ID 不能包含控制字符");
+    if (ids.has(id)) throw new Error(`批注回应 ID 重复：${id}`);
+    ids.add(id);
+    const body = requireString(item.body, "回应正文");
+    if (!body.trim()) throw new Error("回应正文不能为空");
+    const reply: ProjectAnnotationReply = { id, body };
+    if (item.createdAt !== undefined) reply.createdAt = requireString(item.createdAt, "回应时间");
+    return reply;
+  });
+}
+
 function validateAnnotations(value: unknown, kind: ProjectNode["kind"]): ProjectAnnotation[] {
   if (!Array.isArray(value)) throw new Error("节点批注必须是数组");
   const ids = new Set<string>();
@@ -150,6 +181,10 @@ function validateAnnotations(value: unknown, kind: ProjectNode["kind"]): Project
     if (item.page !== undefined) {
       if (kind !== "pdf") throw new Error("只有 PDF 批注可以指定页码");
       annotation.page = requirePage(item.page, "批注页码");
+    }
+    if (item.replies !== undefined) {
+      const replies = validateAnnotationReplies(item.replies);
+      if (replies.length) annotation.replies = replies;
     }
     return annotation;
   });
@@ -231,6 +266,12 @@ export function validateProject(value: unknown): Project {
     if (item.targetPage !== undefined) {
       link.targetPage = requirePage(item.targetPage, "引用页码");
       if (nodeById.get(target)?.kind !== "pdf") throw new Error(`只有 PDF 引用可以指定页码：${id}`);
+    }
+    if (item.labelPosition !== undefined) {
+      if (typeof item.labelPosition !== "number" || !Number.isFinite(item.labelPosition) || item.labelPosition < 0.05 || item.labelPosition > 0.95) {
+        throw new Error("连线标签位置必须在 0.05 到 0.95 之间");
+      }
+      link.labelPosition = item.labelPosition;
     }
     return link;
   });

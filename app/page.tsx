@@ -29,6 +29,10 @@ function appendToIndex<K, V>(index: Map<K, V[]>, key: K, value: V) {
   else index.set(key, [value]);
 }
 
+function hasOpenUnrepliedAnnotation(node?: ProjectNode): boolean {
+  return Boolean(node?.annotations?.some(annotation => !annotation.collapsed && !annotation.replies?.length));
+}
+
 export default function Home() {
   const chrome = useWorkspaceChrome();
   const [workspace, setWorkspace] = useState<Workspace>(emptyWorkspace);
@@ -54,6 +58,9 @@ export default function Home() {
   const desktopCommands = useRef<Partial<Record<DesktopCommand, () => void>>>({});
   const currentWorkspace = useRef(workspace);
   currentWorkspace.current = workspace;
+  const currentActiveId = useRef<string | null>(null);
+  currentActiveId.current = activeId;
+  const dismissedDrawersRef = useRef<Set<string>>(new Set());
   const importInput = useRef<HTMLInputElement>(null);
   const folderInput = useRef<HTMLInputElement>(null);
   const archiveInput = useRef<HTMLInputElement>(null);
@@ -66,6 +73,8 @@ export default function Home() {
   const nodes = project.nodes;
   const nodeById = useMemo(() => new Map(nodes.map(node => [node.id, node])), [nodes]);
   const nodeByPath = useMemo(() => new Map(nodes.map(node => [node.path, node])), [nodes]);
+  const currentNodeById = useRef(nodeById);
+  currentNodeById.current = nodeById;
   const currentNodeByPath = useRef(nodeByPath);
   currentNodeByPath.current = nodeByPath;
   const citationCache = useRef<{ signature: string; index: Map<string, ProjectNode> } | null>(null);
@@ -137,6 +146,25 @@ export default function Home() {
   const updateProject = useCallback((patch: Partial<Project>) => { change(w => ({ ...w, project: { ...w.project, ...patch } })); }, [change]);
   const updateNode = useCallback((id: string, patch: Partial<ProjectNode>) => { change(w => ({ ...w, project: { ...w.project, nodes: w.project.nodes.map(n => n.id === id ? { ...n, ...patch } : n) } })); }, [change]);
   const commitNodePosition = useCallback((id: string, position: ProjectNode["position"]) => updateNode(id, { position }), [updateNode]);
+  const commitLinkLabelPosition = useCallback((id: string, labelPosition?: number) => {
+    const existing = currentWorkspace.current.project.links.find(link => link.id === id);
+    if (!existing || existing.labelPosition === labelPosition) return;
+    change(w => ({
+      ...w,
+      project: {
+        ...w.project,
+        links: w.project.links.map(link => {
+          if (link.id !== id) return link;
+          if (labelPosition === undefined) {
+            const next: ProjectLink = { ...link };
+            delete next.labelPosition;
+            return next;
+          }
+          return { ...link, labelPosition };
+        }),
+      },
+    }));
+  }, [change]);
   const updateActivePage = useCallback((page: number) => { if (activeId) updateNode(activeId, { page }); }, [activeId, updateNode]);
   const changeZoom = useCallback((zoom: number) => change(w => ({ ...w, project: { ...w.project, view: { ...w.project.view, zoom } } })), [change]);
   function updateAnnotations(id: string, update: (annotations: ProjectAnnotation[]) => ProjectAnnotation[]) {
@@ -156,11 +184,17 @@ export default function Home() {
     if (!preview || !selection || selection.isCollapsed || !preview.contains(selection.anchorNode) || !preview.contains(selection.focusNode)) return "";
     return selection.toString();
   }
-  const selectNode = useCallback((id: string, page?: number) => {
+  const selectNode = useCallback((id: string, page?: number, nodeOverride?: ProjectNode) => {
+    const sameNode = id === currentActiveId.current;
     setActiveId(id); setInspectorTab("content"); setLinkTarget(""); setMobilePane("reader");
+    if (!sameNode) {
+      const targetNode = nodeOverride ?? currentNodeById.current.get(id);
+      setAnnotationDrawer(hasOpenUnrepliedAnnotation(targetNode) && !dismissedDrawersRef.current.has(id) ? id : null);
+    }
     if (page) updateNode(id, { page });
   }, [updateNode]);
   function editAnnotations(id: string) {
+    dismissedDrawersRef.current.delete(id);
     selectNode(id);
     setAnnotationDrawer(id);
     requestAnimationFrame(() => annotationToggle.current?.focus());
@@ -175,9 +209,12 @@ export default function Home() {
     directory.current = handle;
     desktopDirectory.current = nativeFolder;
     localConnection.current = connection;
+    dismissedDrawersRef.current = new Set();
+    const initialNode = next.project.nodes[0];
     setDirectoryName(connection?.name || nativeFolder?.name || handle?.name || ""); setWorkspace(next); revision.current += 1;
-    setDirty(isDirty); setActiveId(next.project.nodes[0]?.id || null); setInspectorTab("content"); setSearch(""); setError("");
-    setWorkspaceSession(session => session + 1); setAnnotationDrawer(null);
+    setDirty(isDirty); setActiveId(initialNode?.id || null); setInspectorTab("content"); setSearch(""); setError("");
+    setWorkspaceSession(session => session + 1);
+    setAnnotationDrawer(initialNode && hasOpenUnrepliedAnnotation(initialNode) ? initialNode.id : null);
     setNotice(next.warnings.length ? next.warnings.join("；") : `已打开 · ${next.project.title}`);
   }, []);
 
@@ -325,7 +362,7 @@ export default function Home() {
     const id = uid(), parent = parentId ? nodeById.get(parentId) : undefined;
     const node: ProjectNode = { id, title: "未命名笔记", kind: "markdown", path: `content/${id}.md`, parentId, color: null, position: parent ? { x: parent.position.x + 320, y: parent.position.y + 180 } : { x: 60 + (nodes.length % 3) * 310, y: 70 + Math.floor(nodes.length / 3) * 200 }, page: 1, note: "" };
     change(w => ({ ...w, project: { ...w.project, nodes: [...w.project.nodes, node] }, documents: { ...w.documents, [id]: "" } }));
-    selectNode(id); setEditorMode("edit");
+    selectNode(id, undefined, node); setEditorMode("edit");
   }
   async function importFiles(list: FileList | null) {
     if (!list?.length) return;
@@ -349,7 +386,7 @@ export default function Home() {
       // Validate the complete merged project before applying an import.
       await serializeWorkspace(next);
       if (incomingNodes.length || Object.keys(imageAssets).length) change(() => next);
-      if (incomingNodes[0]) selectNode(incomingNodes[0].id);
+      if (incomingNodes[0]) selectNode(incomingNodes[0].id, undefined, incomingNodes[0]);
       setNotice(`已导入 ${incomingNodes.length} 个文档、${Object.keys(imageAssets).length} 张图片${skipped.length ? `；跳过同名文件：${skipped.join("、")}` : ""}${incoming.warnings.length ? `；${incoming.warnings.join("；")}` : ""}`);
     } catch (e) { handleError(e); } finally { setBusy(false); }
   }
@@ -431,7 +468,7 @@ export default function Home() {
           </div>
         </div> : project.view.mode === "map" ? <MapCanvas key={workspaceSession} nodes={nodes} links={project.links} documents={workspace.documents}
           nodeById={nodeById} resolvedColorById={resolvedColorById} linkCountById={linkCountById} activeId={activeId} zoom={zoom} busy={busy}
-          onSelectNode={selectNode} onCommitNodePosition={commitNodePosition} onZoom={changeZoom} onAutoLayout={autoLayout} /> : <div className="linear-content">
+          onSelectNode={selectNode} onCommitNodePosition={commitNodePosition} onCommitLinkLabelPosition={commitLinkLabelPosition} onZoom={changeZoom} onAutoLayout={autoLayout} /> : <div className="linear-content">
           {!nodes.some(n => n.kind === "markdown") && <p>尚无 Markdown 正文。在左侧新建笔记开始写作。</p>}
           {nodes.filter(n => n.kind === "markdown").map(n => <article key={n.id} className="linear-article">
             <button className="article-title" onClick={() => selectNode(n.id)}><h2>{n.title}</h2><span>编辑 ↗</span></button>
@@ -447,7 +484,15 @@ export default function Home() {
           <div className="reader-tabs"><SegmentedControl className="reader-segments" watch={`${inspectorTab}:${activeLinks.length}:${active.id}`}><button aria-pressed={inspectorTab === "content"} onClick={() => setInspectorTab("content")}>内容</button><button aria-pressed={inspectorTab === "relations"} onClick={() => setInspectorTab("relations")}><Icon name="link" />关联 · {activeLinks.length}</button></SegmentedControl>{inspectorTab === "content" && active.kind === "markdown" && <SegmentedControl className="reader-segments" watch={`${editorMode}:${active.id}`}><button aria-pressed={editorMode === "edit"} onClick={() => setEditorMode("edit")}>源码</button><button aria-pressed={editorMode === "preview"} onClick={() => setEditorMode("preview")}>预览</button></SegmentedControl>}</div>
           {inspectorTab === "content" ? <>
             <div className="document-content">{active.kind === "pdf" ? <PDFReader key={workspaceSession} file={workspace.assets[active.path]} page={active.page} onPageChange={updateActivePage} /> : editorMode === "edit" ? <textarea key={active.id} ref={markdownEditor} className="markdown-editor" aria-label="Markdown 正文" value={workspace.documents[active.id] || ""} disabled={busy || !Object.hasOwn(workspace.documents, active.id)} placeholder={"# 标题\n\n在这里写作，也可以用 Markdown 链接引用其他文件。"} spellCheck={false} onChange={e => change(w => ({ ...w, documents: { ...w.documents, [active.id]: e.target.value } }))} /> : <div ref={markdownPreview} className="markdown-preview-wrap"><MarkdownPreview text={workspace.documents[active.id] || ""} path={active.path} assets={workspace.assets} citationIndex={citationIndex} onNavigate={navigateFile} /></div>}</div>
-            <AnnotationsPanel key={`${workspaceSession}:${active.id}`} node={active} disabled={busy} expanded={annotationDrawer === active.id} onExpandedChange={expanded => setAnnotationDrawer(expanded ? active.id : null)} getQuote={selectedQuote} update={update => updateAnnotations(active.id, update)} onJump={page => updateNode(active.id, { page })} toggleRef={annotationToggle} />
+            <AnnotationsPanel key={`${workspaceSession}:${active.id}`} node={active} disabled={busy} expanded={annotationDrawer === active.id} onExpandedChange={expanded => {
+              if (expanded) {
+                dismissedDrawersRef.current.delete(active.id);
+                setAnnotationDrawer(active.id);
+              } else {
+                dismissedDrawersRef.current.add(active.id);
+                setAnnotationDrawer(null);
+              }
+            }} getQuote={selectedQuote} update={update => updateAnnotations(active.id, update)} onJump={page => updateNode(active.id, { page })} toggleRef={annotationToggle} />
           </> : <div className="relations-panel">
             <section><h3>层级与颜色</h3><label>父节点<select aria-label="父节点" value={active.parentId || ""} onChange={e => updateNode(active.id, { parentId: e.target.value || null })}><option value="">无 · 根节点</option>{nodes.filter(n => !excludedParentIds.has(n.id)).map(n => <option key={n.id} value={n.id}>{n.title}</option>)}</select></label><div className="color-row"><span>分支颜色</span><button className={!active.color ? "selected" : ""} onClick={() => updateNode(active.id, { color: null })}>继承</button>{palette.map(c => <button key={c} aria-label={`分支颜色 ${c}`} aria-pressed={active.color === c} className="color-swatch" style={{ backgroundColor: c }} onClick={() => updateNode(active.id, { color: c })} />)}</div><p className="field-hint">子节点继承颜色，设置后可独立覆盖。</p><button className="full-button" onClick={() => addMarkdown(active.id)}><Icon name="plus" />添加子笔记</button></section>
             <section><h3>连接资料</h3><label>目标文件<select aria-label="关联目标" value={linkTarget} onChange={e => { setLinkTarget(e.target.value); setLinkPage(nodeById.get(e.target.value)?.page || 1); }}><option value="">选择 Markdown 或 PDF</option>{nodes.filter(n => n.id !== active.id).map(n => <option key={n.id} value={n.id}>{n.kind === "pdf" ? "PDF" : "MD"} · {n.title}</option>)}</select></label>{nodeById.get(linkTarget)?.kind === "pdf" && <label>引用页码<input aria-label="引用页码" type="number" min="1" value={linkPage} onChange={e => setLinkPage(Number(e.target.value))} /></label>}<label>关系名称<input aria-label="关系名称" placeholder="例如：参考、依据、待核对" value={linkLabel} onChange={e => setLinkLabel(e.target.value)} /></label><button className="primary full-button" disabled={!linkTarget || busy} onClick={addLink}><Icon name="link" />建立关联</button></section>

@@ -247,7 +247,7 @@ async function annotationContrast(name) {
     for (const field of element.querySelectorAll("textarea, input")) sample(field);
     return { clip, points };
   });
-  const backdrop = await page.screenshot({ clip, scale: "css", style: ".annotations-drawer, .annotations-drawer * { color: transparent !important; caret-color: transparent !important; }" });
+  const backdrop = await page.screenshot({ clip, scale: "css", style: ".annotations-drawer, .annotations-drawer * { color: transparent !important; caret-color: transparent !important; } .annotations-drawer *::placeholder { color: transparent !important; }" });
   const { data, info } = await sharp(backdrop).removeAlpha().raw().toBuffer({ resolveWithObject: true });
   const rendered = points.map(({ x, y, color, label }) => {
     const offset = (y * info.width + x) * info.channels;
@@ -746,6 +746,7 @@ try {
       assert.ok(await page.evaluate(({ feature, value }) => matchMedia(`(${feature}: ${value})`).matches, { feature, value }));
       if (feature === "prefers-reduced-motion") assert.equal(await drawerToggle().evaluate(button => getComputedStyle(button).transitionDuration), "0s");
       else assert.equal(await drawer().evaluate(element => getComputedStyle(element).backgroundImage), "none");
+      await settleAnimations(drawer());
       await annotationContrast(`annotations-${feature}`);
     }
     await cdp.send("Emulation.setEmulatedMedia", { features: [] });
@@ -984,6 +985,621 @@ try {
     await page.mouse.move(0, 0);
     await motionCdp.send("Emulation.setEmulatedMedia", { features: [] });
     await motionCdp.detach();
+  });
+
+  const denseProject = {
+    format: "zhijian",
+    version: 2,
+    title: "Dense link label layout",
+    nodes: [
+      node("Draft A", "markdown", "notes/a.md", 40, 40),
+      node("Draft B", "markdown", "notes/b.md", 40, 220),
+      node("Draft C", "markdown", "notes/c.md", 40, 400),
+      node("Draft D", "markdown", "notes/d.md", 40, 580),
+      node("Source 1", "pdf", "sources/s1.pdf", 520, 40),
+      node("Source 2", "pdf", "sources/s2.pdf", 520, 220),
+      node("Source 3", "markdown", "notes/s3.md", 520, 400),
+      node("Source 4", "markdown", "notes/s4.md", 520, 580),
+    ],
+    links: [
+      { id: "l1", source: "Draft A", target: "Source 2", targetPage: 1, label: "核心论证依据 Core thesis" },
+      { id: "l2", source: "Draft A", target: "Source 3", label: "结构对照与方法论" },
+      { id: "l3", source: "Draft B", target: "Source 1", targetPage: 2, label: "历史脉络引证 Context" },
+      { id: "l4", source: "Draft B", target: "Source 3", label: "田野案例交叉核验" },
+      { id: "l5", source: "Draft B", target: "Source 4", label: "反向例证 Counterexample" },
+      { id: "l6", source: "Draft C", target: "Source 1", targetPage: 1, label: "原始文献摘录" },
+      { id: "l7", source: "Draft C", target: "Source 2", targetPage: 2, label: "实验数据对照 Benchmark" },
+      { id: "l8", source: "Draft D", target: "Source 2", targetPage: 1, label: "延伸讨论与后续问题" },
+    ],
+    view: { mode: "map", zoom: 1 },
+    sideNote: "",
+  };
+  const denseArchive = Buffer.from(zipSync({
+    "workspace.json": strToU8(JSON.stringify(denseProject)),
+    "notes/a.md": strToU8("# Draft A\n\nPrimary argument.\n"),
+    "notes/b.md": strToU8("# Draft B\n\nSecondary analysis.\n"),
+    "notes/c.md": strToU8("# Draft C\n\nEmpirical notes.\n"),
+    "notes/d.md": strToU8("# Draft D\n\nFurther discussion.\n"),
+    "notes/s3.md": strToU8("# Source 3\n\nMethod notes.\n"),
+    "notes/s4.md": strToU8("# Source 4\n\nCounterexample.\n"),
+    "sources/s1.pdf": pdf,
+    "sources/s2.pdf": pdf,
+  }));
+
+  async function waitLinkLabelsReady() {
+    await page.waitForFunction(() => document.querySelector(".map-link-labels")?.dataset.labelsReady === "true");
+    await settleAnimations(page.locator(".map-link-labels"));
+  }
+
+  async function measureLabelOverlaps() {
+    return page.evaluate(() => {
+      const board = document.querySelector(".map-board").getBoundingClientRect();
+      const labels = [...document.querySelectorAll(".line-label")].map(el => {
+        const r = el.getBoundingClientRect();
+        return { id: el.dataset.linkId, pinned: el.dataset.pinned === "true", left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height };
+      });
+      const overlaps = [];
+      for (let i = 0; i < labels.length; i++) {
+        for (let j = i + 1; j < labels.length; j++) {
+          const a = labels[i], b = labels[j];
+          const ox = Math.max(0, Math.min(a.right, b.right) - Math.max(a.left, b.left));
+          const oy = Math.max(0, Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top));
+          if (ox * oy > 0) overlaps.push({ a: a.id, b: b.id, ox, oy, area: ox * oy });
+        }
+      }
+      const outOfBoard = labels.filter(l => l.left < board.left - 1 || l.right > board.right + 1 || l.top < board.top - 1 || l.bottom > board.bottom + 1);
+      return { count: labels.length, labels, overlaps, outOfBoard };
+    });
+  }
+
+  function linkCurve(sourcePos, targetPos, zoom = 1) {
+    const delta = (targetPos.x - sourcePos.x) * zoom;
+    const vertical = Math.abs(delta) < 250;
+    const direction = delta < 0 ? -1 : 1;
+    const sx = sourcePos.x * zoom + (vertical || direction > 0 ? 240 : 0);
+    const tx = targetPos.x * zoom + (vertical || direction < 0 ? 240 : 0);
+    const sy = sourcePos.y * zoom + 66;
+    const ty = targetPos.y * zoom + 66;
+    const bend = vertical ? 56 : Math.max(12, Math.abs(tx - sx) * 0.48) * direction;
+    const endBend = vertical ? bend : -bend;
+    return { p0: { x: sx, y: sy }, p1: { x: sx + bend, y: sy }, p2: { x: tx + endBend, y: ty }, p3: { x: tx, y: ty } };
+  }
+
+  function evalBezier(curve, t) {
+    const u = 1 - t;
+    return {
+      x: u ** 3 * curve.p0.x + 3 * u ** 2 * t * curve.p1.x + 3 * u * t ** 2 * curve.p2.x + t ** 3 * curve.p3.x,
+      y: u ** 3 * curve.p0.y + 3 * u ** 2 * t * curve.p1.y + 3 * u * t ** 2 * curve.p2.y + t ** 3 * curve.p3.y,
+    };
+  }
+
+  function minCurveDistance(curve, point) {
+    let best = Infinity;
+    for (let step = 0; step <= 200; step++) {
+      const t = 0.1 + (0.8 * step) / 200;
+      const p = evalBezier(curve, t);
+      best = Math.min(best, Math.hypot(p.x - point.x, p.y - point.y));
+    }
+    return best;
+  }
+
+  async function labelContrast(name) {
+    const { clip, points } = await page.locator(".map-scroll").evaluate(scroll => {
+      const box = scroll.getBoundingClientRect();
+      const clip = { x: Math.floor(box.x), y: Math.floor(box.y), width: Math.ceil(box.right) - Math.floor(box.x), height: Math.ceil(box.bottom) - Math.floor(box.y) };
+      const points = [];
+      for (const textEl of scroll.querySelectorAll(".line-label-text")) {
+        if (!textEl.checkVisibility({ opacityProperty: true })) continue;
+        const rect = textEl.getBoundingClientRect();
+        const start = Math.max(rect.left, box.left) + 2;
+        const end = Math.min(rect.right, box.right) - 2;
+        const midY = rect.top + rect.height / 2;
+        if (start >= end || midY <= box.top + 2 || midY >= box.bottom - 2) continue;
+        const color = getComputedStyle(textEl).color.match(/\d+/g).map(Number);
+        let opacity = 1;
+        for (let cur = textEl; cur && cur !== scroll; cur = cur.parentElement) {
+          opacity *= parseFloat(getComputedStyle(cur).opacity || "1");
+        }
+        for (const fraction of [0.25, 0.5, 0.75]) {
+          points.push({ x: Math.floor(start + (end - start) * fraction) - clip.x, y: Math.floor(midY) - clip.y, color, opacity, label: textEl.textContent.trim() });
+        }
+      }
+      return { clip, points };
+    });
+    const backdrop = await page.screenshot({ clip, scale: "css", style: ".line-label-text { color: transparent !important; }" });
+    const { data, info } = await sharp(backdrop).removeAlpha().raw().toBuffer({ resolveWithObject: true });
+    const rendered = points.map(({ x, y, color, opacity, label }) => {
+      const offset = (y * info.width + x) * info.channels;
+      const bg = [...data.subarray(offset, offset + 3)];
+      const fg = color.map((ch, idx) => Math.round(ch * opacity + bg[idx] * (1 - opacity)));
+      return { label, ratio: contrastRatio(fg, bg) };
+    });
+    assert.ok(rendered.length >= 12, `${name}: insufficient link label contrast samples (${rendered.length})`);
+    assert.deepEqual(rendered.filter(({ ratio }) => !(ratio >= 4.5)), [], `${name}: link label rendered contrast below 4.5:1`);
+    report.contrast.push({ name, renderedSamples: rendered.length, renderedMinimum: Math.min(...rendered.map(s => s.ratio)) });
+  }
+
+  await check("dense crossing link labels auto-avoid overlaps and highlight curves on hover", async () => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.evaluate(() => { document.documentElement.style.fontSize = ""; });
+    await upload(denseArchive, "dense-links.zip");
+    await page.waitForFunction(() => document.querySelectorAll(".line-label").length === 8);
+    await waitLinkLabelsReady();
+
+    const layoutCheck = await measureLabelOverlaps();
+    assert.equal(layoutCheck.count, 8);
+    assert.deepEqual(layoutCheck.overlaps, [], `dense crossing link labels must not overlap: ${JSON.stringify(layoutCheck.overlaps)}`);
+    assert.deepEqual(layoutCheck.outOfBoard, [], `link labels must stay inside board: ${JSON.stringify(layoutCheck.outOfBoard)}`);
+
+    // Hover highlights belonging curve with anchor bead
+    const firstLabel = page.locator('.line-label[data-link-id="l1"]');
+    await firstLabel.hover();
+    assert.equal(await page.locator(".map-lines .reference-line.active-link").count(), 1);
+    assert.equal(await page.locator(".map-lines .reference-line.active-link .line-anchor-bead").count(), 1);
+
+    // Single click without drag must not dirty workspace or pan canvas
+    const statusBeforeClick = await page.locator(".save-status").innerText();
+    await firstLabel.click();
+    assert.equal(await page.locator(".save-status").innerText(), statusBeforeClick, "clicking a link label without moving must not mark workspace dirty");
+    assert.equal(await firstLabel.getAttribute("data-pinned"), null, "clicking a link label without moving must not pin it");
+
+    await page.mouse.move(0, 0);
+    await firstLabel.blur();
+    assert.equal(await page.locator(".map-lines .reference-line.active-link").count(), 0);
+
+    // 60% zoom must keep all 8 dense crossing labels inside non-negative board bounds with zero overlap
+    const zoomOut = page.getByRole("button", { name: "缩小图间距", exact: true });
+    const zoomIn = page.getByRole("button", { name: "放大图间距", exact: true });
+    await zoomOut.click();
+    await zoomOut.click();
+    assert.equal(await page.locator(".map-footer output").innerText(), "60%");
+    await waitLinkLabelsReady();
+    const zoom60Check = await measureLabelOverlaps();
+    assert.deepEqual(zoom60Check.overlaps, [], `dense labels at 60% zoom must not overlap: ${JSON.stringify(zoom60Check.overlaps)}`);
+    assert.deepEqual(zoom60Check.outOfBoard, [], `dense labels at 60% zoom must stay inside non-negative board bounds: ${JSON.stringify(zoom60Check.outOfBoard)}`);
+    await zoomIn.click();
+    await zoomIn.click();
+    assert.equal(await page.locator(".map-footer output").innerText(), "100%");
+    await waitLinkLabelsReady();
+
+    await shot("dense-link-labels-light");
+  });
+
+  await check("dragging a link label tracks its Bezier curve with zero selection and live neighbor avoidance", async () => {
+    const label = page.locator('.line-label[data-link-id="l1"]');
+    const beforeBox = await label.boundingBox();
+    const boardBox = await page.locator(".map-board").boundingBox();
+    const curve = linkCurve(denseProject.nodes[0].position, denseProject.nodes[5].position, 1);
+    const startCenter = { x: beforeBox.x + beforeBox.width / 2, y: beforeBox.y + beforeBox.height / 2 };
+    const startBoardX = startCenter.x - boardBox.x;
+    const targetT = startBoardX < (curve.p0.x + curve.p3.x) / 2 ? 0.78 : 0.22;
+    const targetBoard = evalBezier(curve, targetT);
+    const midBoard = evalBezier(curve, (targetT + 0.5) / 2);
+
+    await page.mouse.move(startCenter.x, startCenter.y);
+    await page.mouse.down();
+    await page.mouse.move(boardBox.x + midBoard.x, boardBox.y + midBoard.y, { steps: 6 });
+    await settleAnimations(label);
+
+    const midDrag = await label.evaluate(el => {
+      const chip = el.querySelector(".line-label-chip");
+      const chipTransform = getComputedStyle(chip).transform;
+      const matrix = new DOMMatrixReadOnly(chipTransform === "none" ? undefined : chipTransform);
+      return {
+        draggingAttr: el.hasAttribute("data-dragging"),
+        labelDuration: getComputedStyle(el).transitionDuration,
+        chipScaleX: matrix.a,
+        shellUserSelect: getComputedStyle(document.querySelector(".app-shell")).userSelect,
+        selection: getSelection().toString(),
+        anchorBeads: document.querySelectorAll(".map-lines .active-link .line-anchor-bead").length,
+      };
+    });
+    assert.equal(midDrag.draggingAttr, true, "dragged link label must have data-dragging");
+    assert.equal(midDrag.labelDuration, "0s", "dragged link label must track with 0s transition");
+    assert.ok(midDrag.chipScaleX > 1.03, `dragged chip should lift visually: ${JSON.stringify(midDrag)}`);
+    assert.equal(midDrag.shellUserSelect, "none", "dragging link label must suppress text selection");
+    assert.equal(midDrag.selection, "", "no text should be selected while dragging link label");
+    assert.equal(midDrag.anchorBeads, 1, "active anchor bead must appear on dragged curve");
+
+    await page.mouse.move(boardBox.x + targetBoard.x, boardBox.y + targetBoard.y, { steps: 8 });
+    await page.waitForTimeout(70);
+    await page.mouse.up();
+    await waitLinkLabelsReady();
+
+    assert.equal(await page.locator("[data-dragging]").count(), 0);
+    assert.equal(await label.getAttribute("data-pinned"), "true");
+    const afterBox = await label.boundingBox();
+    const afterBoardBox = await page.locator(".map-board").boundingBox();
+    const afterCenter = { x: afterBox.x + afterBox.width / 2, y: afterBox.y + afterBox.height / 2 };
+    assert.ok(Math.hypot(afterCenter.x - startCenter.x, afterCenter.y - startCenter.y) > 25, "dragged link label should move along curve");
+    const dist = minCurveDistance(curve, { x: afterCenter.x - afterBoardBox.x, y: afterCenter.y - afterBoardBox.y });
+    assert.ok(dist <= 2.5, `dragged link label center must lie on its Bezier curve (distance=${dist.toFixed(2)}px)`);
+
+    const postDragLayout = await measureLabelOverlaps();
+    assert.deepEqual(postDragLayout.overlaps, [], `neighbor labels must avoid dragged label with zero overlap: ${JSON.stringify(postDragLayout.overlaps)}`);
+  });
+
+  await check("link label manual position persists across ZIP roundtrip and resets via double-click and keyboard", async () => {
+    const l1 = page.locator('.line-label[data-link-id="l1"]');
+    const beforeExportBox = await l1.boundingBox();
+    const beforeExportBoard = await page.locator(".map-board").boundingBox();
+    const expectedRel = {
+      x: beforeExportBox.x + beforeExportBox.width / 2 - beforeExportBoard.x,
+      y: beforeExportBox.y + beforeExportBox.height / 2 - beforeExportBoard.y,
+    };
+
+    const pending = page.waitForEvent("download");
+    await page.getByRole("button", { name: "导出工程", exact: true }).click();
+    const archiveBytes = await readFile(await (await pending).path());
+    const entries = unzipSync(archiveBytes);
+    const saved = JSON.parse(strFromU8(entries["workspace.json"]));
+    const savedL1 = saved.links.find(item => item.id === "l1");
+    assert.equal(typeof savedL1.labelPosition, "number");
+    assert.ok(savedL1.labelPosition >= 0.1 && savedL1.labelPosition <= 0.9, `persisted labelPosition out of bounds: ${savedL1.labelPosition}`);
+    for (const other of saved.links.filter(item => item.id !== "l1")) {
+      assert.equal(Object.hasOwn(other, "labelPosition"), false, `unmoved auto link ${other.id} should omit labelPosition`);
+    }
+
+    await upload(archiveBytes, "dense-links-roundtrip.zip");
+    await page.waitForFunction(() => document.querySelectorAll(".line-label").length === 8);
+    await waitLinkLabelsReady();
+
+    assert.equal(await l1.getAttribute("data-pinned"), "true");
+    const reopenedBox = await l1.boundingBox();
+    const reopenedBoard = await page.locator(".map-board").boundingBox();
+    const reopenedRel = {
+      x: reopenedBox.x + reopenedBox.width / 2 - reopenedBoard.x,
+      y: reopenedBox.y + reopenedBox.height / 2 - reopenedBoard.y,
+    };
+    assert.ok(Math.hypot(reopenedRel.x - expectedRel.x, reopenedRel.y - expectedRel.y) <= 2.5, `reopened label shifted: ${JSON.stringify({ expectedRel, reopenedRel })}`);
+    assert.deepEqual((await measureLabelOverlaps()).overlaps, [], "reopened dense labels must not overlap");
+
+    // Keyboard stepping & Enter reset on l2
+    const l2 = page.locator('.line-label[data-link-id="l2"]');
+    const l2Before = await l2.boundingBox();
+    await l2.focus();
+    await page.keyboard.press("ArrowRight");
+    await page.keyboard.press("ArrowRight");
+    await waitLinkLabelsReady();
+    assert.equal(await l2.getAttribute("data-pinned"), "true");
+    const l2Moved = await l2.boundingBox();
+    assert.ok(Math.hypot(l2Moved.x - l2Before.x, l2Moved.y - l2Before.y) > 8, "keyboard ArrowRight must move link label along curve");
+    assert.deepEqual((await measureLabelOverlaps()).overlaps, [], "keyboard-moved label must keep zero overlap");
+    await l2.press("Enter");
+    await waitLinkLabelsReady();
+    assert.equal(await l2.getAttribute("data-pinned"), null, "Enter must clear manual pin on link label");
+
+    // Double-click reset on l1
+    await l1.dblclick();
+    await waitLinkLabelsReady();
+    assert.equal(await l1.getAttribute("data-pinned"), null, "double-click must clear manual pin on link label");
+    assert.deepEqual((await measureLabelOverlaps()).overlaps, [], "reset labels must keep zero overlap");
+  });
+
+  await check("dense link labels satisfy 6x typography, 4.5:1 contrast, zero overflow and reduced motion across themes", async () => {
+    const toggle = page.getByRole("button", { name: "切换深浅外观", exact: true });
+    for (const theme of ["light", "dark"]) {
+      if (theme === "dark") await toggle.click();
+      for (const enlarged of [false, true]) {
+        await page.evaluate(isEnlarged => { document.documentElement.style.fontSize = isEnlarged ? "32px" : ""; }, enlarged);
+        await page.waitForTimeout(120);
+        await waitLinkLabelsReady();
+        const tag = `dense-labels-${theme}${enlarged ? "-text200" : ""}`;
+        assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), `${tag}: horizontal page overflow`);
+        await typography(tag, enlarged);
+        await labelContrast(tag);
+        const overlapCheck = await measureLabelOverlaps();
+        assert.deepEqual(overlapCheck.overlaps, [], `${tag}: dense labels overlap ${JSON.stringify(overlapCheck.overlaps)}`);
+        if (theme === "dark" && !enlarged) await shot("dense-link-labels-dark");
+      }
+      await page.evaluate(() => { document.documentElement.style.fontSize = ""; });
+    }
+
+    // High-contrast and reduced-transparency degradation: solid border, zero backdrop blur, zero glass shadow across hover/focus/rest
+    const a11yCdp = await context.newCDPSession(page);
+    for (const feature of [
+      { name: "prefers-contrast", value: "more" },
+      { name: "prefers-reduced-transparency", value: "reduce" },
+    ]) {
+      await a11yCdp.send("Emulation.setEmulatedMedia", { features: [feature] });
+      const hoveredLabel = page.locator('.line-label[data-link-id="l1"]');
+      await hoveredLabel.hover();
+      await settleAnimations(page.locator(".map-link-labels"));
+      const styles = await page.evaluate(() => {
+        const probe = document.createElement("span");
+        probe.style.borderTop = "1px solid var(--focus)";
+        probe.style.borderBottom = "1px solid var(--muted)";
+        document.querySelector(".app-shell").append(probe);
+        const expectedFocus = getComputedStyle(probe).borderTopColor;
+        const expectedMuted = getComputedStyle(probe).borderBottomColor;
+        probe.remove();
+        const inspect = selector => {
+          const chip = document.querySelector(`${selector} .line-label-chip`);
+          const cs = getComputedStyle(chip);
+          return {
+            backdropFilter: cs.backdropFilter,
+            boxShadow: cs.boxShadow,
+            borderTopColor: cs.borderTopColor,
+          };
+        };
+        return {
+          expectedFocus,
+          expectedMuted,
+          hovered: inspect('.line-label[data-link-id="l1"]'),
+          resting: inspect('.line-label[data-link-id="l3"]'),
+        };
+      });
+      assert.equal(styles.hovered.backdropFilter, "none", `${feature.name}: hovered chip must disable backdrop-filter`);
+      assert.equal(styles.hovered.boxShadow, "none", `${feature.name}: hovered chip must disable glass shadow`);
+      assert.equal(styles.hovered.borderTopColor, styles.expectedFocus, `${feature.name}: hovered chip must use solid --focus border`);
+      assert.equal(styles.resting.backdropFilter, "none", `${feature.name}: resting chip must disable backdrop-filter`);
+      assert.equal(styles.resting.boxShadow, "none", `${feature.name}: resting chip must disable glass shadow`);
+      assert.equal(styles.resting.borderTopColor, styles.expectedMuted, `${feature.name}: resting chip must use solid --muted border`);
+      const hBox = await hoveredLabel.boundingBox();
+      await page.mouse.move(hBox.x + hBox.width / 2, hBox.y + hBox.height / 2);
+      await page.mouse.down();
+      await settleAnimations(hoveredLabel);
+      const dragStyles = await hoveredLabel.locator(".line-label-chip").evaluate(chip => {
+        const cs = getComputedStyle(chip);
+        return { backdropFilter: cs.backdropFilter, boxShadow: cs.boxShadow, borderTopColor: cs.borderTopColor };
+      });
+      await page.mouse.up();
+      assert.equal(dragStyles.backdropFilter, "none", `${feature.name}: dragging chip must disable backdrop-filter`);
+      assert.equal(dragStyles.boxShadow, "none", `${feature.name}: dragging chip must disable glass shadow`);
+      assert.equal(dragStyles.borderTopColor, styles.expectedFocus, `${feature.name}: dragging chip must use solid --focus border`);
+      await hoveredLabel.blur();
+      await page.mouse.move(0, 0);
+    }
+    await a11yCdp.send("Emulation.setEmulatedMedia", { features: [] });
+    await a11yCdp.detach();
+
+    // Reduced motion: 0s transitions, zero chip scale bounce during drag, still 1:1 draggable
+    const rmCdp = await context.newCDPSession(page);
+    await rmCdp.send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
+    const l1 = page.locator('.line-label[data-link-id="l1"]');
+    const box = await l1.boundingBox();
+    const rmBoard = await page.locator(".map-board").boundingBox();
+    const rmCurve = linkCurve(denseProject.nodes[0].position, denseProject.nodes[5].position, 1);
+    const startX = box.x + box.width / 2, startY = box.y + box.height / 2;
+    const rmTarget = evalBezier(rmCurve, startX - rmBoard.x < (rmCurve.p0.x + rmCurve.p3.x) / 2 ? 0.78 : 0.22);
+    await page.mouse.move(startX, startY);
+    await page.mouse.down();
+    await page.mouse.move(rmBoard.x + rmTarget.x, rmBoard.y + rmTarget.y, { steps: 4 });
+    const reducedDrag = await l1.evaluate(el => ({
+      labelDuration: getComputedStyle(el).transitionDuration,
+      chipDuration: getComputedStyle(el.querySelector(".line-label-chip")).transitionDuration,
+      chipTransform: getComputedStyle(el.querySelector(".line-label-chip")).transform,
+    }));
+    await page.mouse.up();
+    assert.equal(reducedDrag.labelDuration, "0s");
+    assert.equal(reducedDrag.chipDuration, "0s");
+    assert.equal(reducedDrag.chipTransform, "none", "reduced motion must disable chip lift scale");
+    assert.equal(await l1.getAttribute("data-pinned"), "true", "reduced motion must still allow 1:1 drag positioning");
+    await rmCdp.send("Emulation.setEmulatedMedia", { features: [] });
+    await rmCdp.detach();
+    await toggle.click();
+  });
+
+  await check("annotation replies auto-fold, respect dismissed drawer memory, roundtrip ZIP, omit empty replies and retain layout and contrast", async () => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.evaluate(() => { document.documentElement.style.fontSize = ""; });
+
+    const replyProject = {
+      format: "zhijian",
+      version: 2,
+      title: "Annotation reply regression",
+      nodes: [
+        {
+          ...node("Reply note", "markdown", "notes/reply.md", 40, 50),
+          annotations: [
+            { id: "a1", quote: "First observation", body: "请补充实验参数。", collapsed: false, createdAt: "2026-12-10T01:00:00.000Z" },
+            { id: "a2", quote: "Second observation", body: "核对第二段表述。", collapsed: false, createdAt: "2026-12-10T01:05:00.000Z" },
+          ],
+        },
+        {
+          ...node("Reply PDF", "pdf", "sources/reply.pdf", 360, 180),
+          page: 2,
+          annotations: [
+            { id: "p1", quote: "SYNTHETIC SECOND PAGE", body: "确认第二页参数。", page: 2, collapsed: false, createdAt: "2026-12-10T01:10:00.000Z" },
+          ],
+        },
+        {
+          ...node("Collapsed note", "markdown", "notes/collapsed.md", 40, 320),
+          annotations: [
+            { id: "c1", body: "已折叠历史批注。", collapsed: true, createdAt: "2026-12-10T01:15:00.000Z" },
+          ],
+        },
+      ],
+      links: [],
+      view: { mode: "map", zoom: 1 },
+      sideNote: "",
+    };
+    const replyArchive = Buffer.from(zipSync({
+      "workspace.json": strToU8(JSON.stringify(replyProject)),
+      "notes/reply.md": strToU8("# Reply note\n\nFirst observation and Second observation.\n"),
+      "notes/collapsed.md": strToU8("# Collapsed note\n\nFolded annotation only.\n"),
+      "sources/reply.pdf": pdf,
+    }));
+
+    // Auto-expand on open when initial node has open unreplied annotations
+    await upload(replyArchive, "annotation-replies.zip");
+    await page.waitForFunction(() => document.querySelector('input[aria-label="工程名称"]')?.value === "Annotation reply regression");
+    await drawer().locator(".annotations-scroll").waitFor({ state: "visible" });
+    await settleAnimations(drawer());
+    assert.equal(await drawerToggle().getAttribute("aria-expanded"), "true");
+    assert.equal((await drawerToggle().innerText()).trim(), "批注 · 2");
+
+    // Manual fold persists within the session across re-select and node switches
+    await drawerToggle().click();
+    await drawer().locator(".annotations-scroll").waitFor({ state: "hidden" });
+    await settleAnimations(drawer());
+    assert.equal(await drawerToggle().getAttribute("aria-expanded"), "false");
+    await fileSelect("Reply note");
+    assert.equal(await drawerToggle().getAttribute("aria-expanded"), "false");
+    await fileSelect("Collapsed note");
+    assert.equal(await drawerToggle().getAttribute("aria-expanded"), "false");
+    await fileSelect("Reply note");
+    assert.equal(await drawerToggle().getAttribute("aria-expanded"), "false");
+
+    // Un-dismissed PDF node with open unreplied annotation auto-expands, then reply auto-folds
+    await fileSelect("Reply PDF");
+    await pdfReady(2);
+    await drawer().locator(".annotations-scroll").waitFor({ state: "visible" });
+    await settleAnimations(drawer());
+    assert.equal(await drawerToggle().getAttribute("aria-expanded"), "true");
+    const pdfCard = annotationCards().first();
+    await pdfCard.getByLabel("批注回应").fill("已核对 PDF 第二页参数。");
+    await pdfCard.getByRole("button", { name: "回应并折叠", exact: true }).click();
+    await pdfCard.getByLabel("批注正文").waitFor({ state: "hidden" });
+    await settleAnimations(pdfCard);
+    assert.equal(await pdfCard.getAttribute("data-replied"), "true");
+    assert.equal(await pdfCard.locator(".annotation-replied-chip").innerText(), "已回应");
+    assert.equal((await drawerToggle().innerText()).trim(), "批注 · 1 · 已回应 1");
+
+    // Reply in Markdown drawer (button submit + Cmd/Ctrl+Enter second reply + focus return)
+    await fileSelect("Reply note");
+    await drawerToggle().click();
+    await drawer().locator(".annotations-scroll").waitFor({ state: "visible" });
+    await settleAnimations(drawer());
+    const card1 = annotationCards().first();
+    const replySubmit = card1.getByRole("button", { name: "回应并折叠", exact: true });
+    assert.equal(await replySubmit.isDisabled(), true);
+    assert.equal(await replySubmit.getAttribute("title"), "回应并折叠（Cmd/Ctrl + Enter）");
+    await card1.getByLabel("批注回应").fill("   \n  ");
+    assert.equal(await replySubmit.isDisabled(), true);
+    await card1.getByLabel("批注回应").fill("已补充激光功率与失谐参数。");
+    assert.equal(await replySubmit.isDisabled(), false);
+    await replySubmit.click();
+    await card1.getByLabel("批注正文").waitFor({ state: "hidden" });
+    await settleAnimations(card1);
+    assert.equal(await card1.locator(".annotation-card-toggle").getAttribute("aria-expanded"), "false");
+    assert.equal(await card1.getAttribute("data-replied"), "true");
+    assert.equal(await card1.locator(".annotation-replied-chip").innerText(), "已回应");
+    assert.equal((await drawerToggle().innerText()).trim(), "批注 · 2 · 已回应 1");
+    assert.equal(await card1.locator(".annotation-card-toggle").evaluate(el => document.activeElement === el), true);
+
+    await card1.locator(".annotation-card-toggle").click();
+    await card1.getByLabel("批注正文").waitFor({ state: "visible" });
+    await settleAnimations(card1);
+    assert.equal(await card1.locator(".annotation-reply-body").innerText(), "已补充激光功率与失谐参数。");
+    await card1.getByLabel("批注回应").fill("二次复核无误。");
+    await card1.getByLabel("批注回应").press("ControlOrMeta+Enter");
+    await card1.getByLabel("批注正文").waitFor({ state: "hidden" });
+    await settleAnimations(card1);
+    assert.equal(await card1.locator(".annotation-replied-chip").innerText(), "已回应 · 2");
+    assert.equal((await drawerToggle().innerText()).trim(), "批注 · 2 · 已回应 1");
+
+    // Reply in linear view auto-folds and updates heading
+    await page.getByRole("button", { name: "线性", exact: true }).click();
+    const replyArticle = page.locator(".linear-article").filter({ has: page.getByRole("heading", { name: "Reply note", exact: true }) });
+    const articleSection = replyArticle.locator(".article-annotations");
+    await articleSection.locator(".annotations-toggle").waitFor({ state: "visible" });
+    await settleAnimations(articleSection);
+    assert.equal((await articleSection.locator(".annotations-toggle").innerText()).trim(), "批注 · 2 · 已回应 1");
+    await articleSection.locator(".annotations-toggle").click();
+    const articleCard2 = articleSection.locator(".annotation-card").nth(1);
+    await articleCard2.getByLabel("批注回应").waitFor({ state: "visible" });
+    await settleAnimations(articleSection);
+    await articleCard2.getByLabel("批注回应").fill("线性视图回应第二条。");
+    await articleCard2.getByRole("button", { name: "回应并折叠", exact: true }).click();
+    await articleCard2.locator(".annotation-body").waitFor({ state: "hidden" });
+    await settleAnimations(articleCard2);
+    assert.equal(await articleCard2.getAttribute("data-replied"), "true");
+    assert.equal(await articleCard2.locator(".annotation-replied-chip").innerText(), "已回应");
+    assert.equal((await articleSection.locator(".annotations-toggle").innerText()).trim(), "批注 · 2 · 已回应 2");
+    await page.getByRole("button", { name: "Map", exact: true }).click();
+
+    // Responsive layout and light/dark rendered contrast with replied annotations at 100% and 200% text
+    const themeToggle = page.getByRole("button", { name: "切换深浅外观", exact: true });
+    for (const theme of ["light", "dark"]) {
+      await page.evaluate(() => { document.documentElement.style.fontSize = ""; });
+      await page.setViewportSize({ width: 1440, height: 900 });
+      if (theme === "dark") await themeToggle.click();
+      for (const target of ["Reply note", "Reply PDF"]) {
+        await page.evaluate(() => { document.documentElement.style.fontSize = ""; });
+        await page.setViewportSize({ width: 1440, height: 900 });
+        await fileSelect(target);
+        if (target === "Reply PDF") await pdfReady(2);
+        if (await drawerToggle().getAttribute("aria-expanded") !== "true") {
+          await drawerToggle().click();
+          await drawer().locator(".annotations-scroll").waitFor({ state: "visible" });
+          await settleAnimations(drawer());
+        }
+        const firstToggle = annotationCards().first().locator(".annotation-card-toggle");
+        if (await firstToggle.getAttribute("aria-expanded") !== "true") {
+          await firstToggle.click();
+          await annotationCards().first().getByLabel("批注正文").waitFor({ state: "visible" });
+          await settleAnimations(annotationCards().first());
+        }
+        for (const width of [1440, 1024, 961, 390]) {
+          await page.setViewportSize({ width, height: 900 });
+          for (const enlarged of [false, true]) {
+            await page.evaluate(isEnlarged => { document.documentElement.style.fontSize = isEnlarged ? "32px" : ""; }, enlarged);
+            await page.waitForTimeout(60);
+            await drawer().locator(".annotations-scroll").evaluate(el => { el.scrollTop = 0; });
+            const label = `replies-${theme}-${target === "Reply PDF" ? "pdf" : "md"}-${width}${enlarged ? "-text200" : ""}`;
+            await annotationLayout(label, true, enlarged, 50);
+            await annotationContrast(label);
+            if (width === 390 && enlarged) await shot(label);
+          }
+        }
+        await page.evaluate(() => { document.documentElement.style.fontSize = ""; });
+        await page.setViewportSize({ width: 1440, height: 900 });
+        await firstToggle.click();
+        await annotationCards().first().getByLabel("批注正文").waitFor({ state: "hidden" });
+        await settleAnimations(annotationCards().first());
+      }
+    }
+    await page.evaluate(() => { document.documentElement.style.fontSize = ""; });
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await themeToggle.click();
+
+    // ZIP export and reopen roundtrip preserves replies and collapsed state
+    const exportPending = page.waitForEvent("download");
+    await page.getByRole("button", { name: "导出工程", exact: true }).click();
+    const repliedArchive = await readFile(await (await exportPending).path());
+    const exportedManifest = JSON.parse(strFromU8(unzipSync(repliedArchive)["workspace.json"]));
+    const savedNote = exportedManifest.nodes.find(n => n.id === "Reply note");
+    const savedPdf = exportedManifest.nodes.find(n => n.id === "Reply PDF");
+    const savedCollapsed = exportedManifest.nodes.find(n => n.id === "Collapsed note");
+    assert.equal(savedNote.annotations[0].collapsed, true);
+    assert.deepEqual(savedNote.annotations[0].replies.map(r => r.body), ["已补充激光功率与失谐参数。", "二次复核无误。"]);
+    assert.ok(savedNote.annotations[0].replies.every(r => r.id && new Date(r.createdAt).toISOString() === r.createdAt));
+    assert.equal(savedNote.annotations[1].collapsed, true);
+    assert.deepEqual(savedNote.annotations[1].replies.map(r => r.body), ["线性视图回应第二条。"]);
+    assert.equal(savedPdf.annotations[0].collapsed, true);
+    assert.deepEqual(savedPdf.annotations[0].replies.map(r => r.body), ["已核对 PDF 第二页参数。"]);
+    assert.equal(Object.hasOwn(savedCollapsed.annotations[0], "replies"), false);
+
+    // Reopen exported ZIP: all annotations are collapsed/replied so drawer starts closed
+    await upload(repliedArchive, "replied-roundtrip.zip");
+    await page.waitForFunction(() => document.querySelector('input[aria-label="节点标题"]')?.value === "Reply note");
+    assert.equal(await drawerToggle().getAttribute("aria-expanded"), "false");
+    assert.equal((await drawerToggle().innerText()).trim(), "批注 · 2 · 已回应 2");
+    await drawerToggle().click();
+    await drawer().locator(".annotations-scroll").waitFor({ state: "visible" });
+    await settleAnimations(drawer());
+    const reopenedCard1 = annotationCards().first();
+    assert.equal(await reopenedCard1.locator(".annotation-replied-chip").innerText(), "已回应 · 2");
+    await reopenedCard1.locator(".annotation-card-toggle").click();
+    await reopenedCard1.getByLabel("批注正文").waitFor({ state: "visible" });
+    await settleAnimations(reopenedCard1);
+    assert.deepEqual(await reopenedCard1.locator(".annotation-reply-body").allInnerTexts(), ["已补充激光功率与失谐参数。", "二次复核无误。"]);
+
+    // Delete all replies on card 1 and verify replies key is omitted on export
+    await reopenedCard1.getByRole("button", { name: "删除第 2 条回应", exact: true }).click();
+    assert.equal(await reopenedCard1.locator(".annotation-replied-chip").innerText(), "已回应");
+    await reopenedCard1.getByRole("button", { name: "删除第 1 条回应", exact: true }).click();
+    assert.equal(await reopenedCard1.getAttribute("data-replied"), null);
+    assert.equal(await reopenedCard1.locator(".annotation-replies").count(), 0);
+    assert.equal((await drawerToggle().innerText()).trim(), "批注 · 2 · 已回应 1");
+
+    const afterDeletePending = page.waitForEvent("download");
+    await page.getByRole("button", { name: "导出工程", exact: true }).click();
+    const afterDeleteManifest = JSON.parse(strFromU8(unzipSync(await readFile(await (await afterDeletePending).path()))["workspace.json"]));
+    const updatedNote = afterDeleteManifest.nodes.find(n => n.id === "Reply note");
+    assert.equal(Object.hasOwn(updatedNote.annotations[0], "replies"), false);
+    assert.deepEqual(updatedNote.annotations[1].replies.map(r => r.body), ["线性视图回应第二条。"]);
   });
   assert.deepEqual(report.pageErrors, [], "browser runtime errors");
   assert.deepEqual(report.consoleErrors, [], "browser console errors");

@@ -72,6 +72,77 @@ test("v2 rejects invalid annotations and omits empty annotation arrays", () => {
   }
 });
 
+test("v2 validates annotation replies, omits empty reply arrays, and roundtrips multiple replies", async () => {
+  const project = projectWithNotes();
+  const annotation = { id: "a", body: "正文" };
+  const reply = { id: "r1", body: "已修改。" };
+  const manifest = (annotations: unknown) => ({
+    ...project,
+    nodes: project.nodes.map((node, index) => index === 0 ? { ...node, annotations } : node),
+  });
+
+  const withEmptyReplies = validateProject(manifest([{ ...annotation, replies: [] }])).nodes[0].annotations![0];
+  assert.equal(Object.hasOwn(withEmptyReplies, "replies"), false);
+
+  const sharedReplyIdAcrossAnnotations = validateProject(manifest([
+    { id: "a1", body: "第一条", replies: [reply] },
+    { id: "a2", body: "第二条", replies: [reply] },
+  ]));
+  assert.equal(sharedReplyIdAcrossAnnotations.nodes[0].annotations![0].replies![0].id, "r1");
+  assert.equal(sharedReplyIdAcrossAnnotations.nodes[0].annotations![1].replies![0].id, "r1");
+
+  for (const invalidReplies of [{}, "已修改", 42, null]) {
+    assert.throws(() => validateProject(manifest([{ ...annotation, replies: invalidReplies }])), /批注回应必须是数组/);
+  }
+  for (const invalidItem of [null, undefined, "text", 12, [], new Date(0)]) {
+    assert.throws(() => validateProject(manifest([{ ...annotation, replies: [invalidItem] }])), /批注回应格式错误/);
+  }
+  assert.throws(() => validateProject(manifest([{ ...annotation, replies: [{ id: "r1", body: "ok", extra: 1 }] }])), /批注回应字段无效/);
+  const nullProtoReply = Object.assign(Object.create(null), { id: "r-null", body: "无原型对象有效" });
+  assert.equal(validateProject(manifest([{ ...annotation, replies: [nullProtoReply] }])).nodes[0].annotations![0].replies![0].id, "r-null");
+  // Sparse array hole must be rejected as an invalid reply object.
+  const sparse: unknown[] = [];
+  sparse.length = 1;
+  assert.throws(() => validateProject(manifest([{ ...annotation, replies: sparse }])), /批注回应格式错误/);
+  assert.throws(() => validateProject(manifest([{ ...annotation, replies: [reply, reply] }])), /批注回应 ID 重复/);
+  for (const id of ["", " ", "r\n1", "r\u007f1", "r\u00851", 1, null, undefined]) {
+    assert.throws(() => validateProject(manifest([{ ...annotation, replies: [{ ...reply, id }] }])), /批注回应 ID/);
+  }
+  for (const body of [null, undefined, 123, {}]) {
+    assert.throws(() => validateProject(manifest([{ ...annotation, replies: [{ ...reply, body }] }])), /回应正文必须是文本/);
+  }
+  for (const body of ["", "   ", "\n\t "]) {
+    assert.throws(() => validateProject(manifest([{ ...annotation, replies: [{ ...reply, body }] }])), /回应正文不能为空/);
+  }
+  for (const createdAt of [2026, null, true, {}]) {
+    assert.throws(() => validateProject(manifest([{ ...annotation, replies: [{ ...reply, createdAt }] }])), /回应时间/);
+  }
+
+  const workspace = await loadWorkspace(new Map([["notes/a.md", textBlob("# A\n")]]));
+  const node = workspace.project.nodes[0];
+  node.annotations = [
+    {
+      id: "comment-1",
+      quote: "# A",
+      body: "请补充实验参数。",
+      collapsed: true,
+      createdAt: "2026-12-10T01:00:00.000Z",
+      replies: [
+        { id: "reply-1", body: "已补充激光功率与失谐。\n保留换行。", createdAt: "2026-12-10T02:00:00.000Z" },
+        { id: "reply-2", body: "二次复核无误。" },
+      ],
+    },
+    { id: "comment-2", body: "无回应批注", collapsed: false },
+  ];
+  const output = await serializeWorkspace(workspace);
+  const savedProject = JSON.parse(await output.get("workspace.json")!.text()) as Project;
+  assert.deepEqual(savedProject.nodes[0].annotations![0].replies, node.annotations[0].replies);
+  assert.equal(Object.hasOwn(savedProject.nodes[0].annotations![1], "replies"), false);
+  assert.equal(Object.hasOwn(savedProject.nodes[0].annotations![0].replies![1], "createdAt"), false);
+  const reopened = await loadWorkspace(output);
+  assert.deepEqual(reopened.project, workspace.project);
+});
+
 test("folder discovery scans nested Markdown/PDF, derives titles and references with PDF page numbers", async () => {
   const workspace = await loadWorkspace(new Map([
     ["notes/chapter.markdown", textBlob("# 一个章节\n\n[研究](../library/paper.pdf#page=4)\n[另一篇](other.md)\n![示意图](../assets/figure%20one.svg)")],
@@ -331,4 +402,42 @@ test("resource write failure leaves the previous manifest intact", async () => {
   await assert.rejects(saveDirectory(directory, workspace), /simulated write failure/);
   assert.equal(await (await directory.getFileHandle("workspace.json")).blob.text(), "old manifest");
   assert.equal(directory.writes.includes("workspace.json"), false);
+});
+
+test("v2 link labelPosition roundtrips cleanly, omits unset keys, and rejects out-of-range or non-numeric values", async () => {
+  const project = projectWithNotes();
+  project.links = [
+    { id: "l-auto", source: "note", target: "paper", targetPage: 3, label: "自动排布" },
+    { id: "l-mid", source: "note", target: "paper", label: "手动中段", labelPosition: 0.375 },
+    { id: "l-min", source: "note", target: "paper", label: "下界", labelPosition: 0.05 },
+    { id: "l-max", source: "note", target: "paper", label: "上界", labelPosition: 0.95 },
+  ];
+
+  const validated = validateProject(project);
+  assert.equal(Object.hasOwn(validated.links[0], "labelPosition"), false);
+  assert.equal(validated.links[1].labelPosition, 0.375);
+  assert.equal(validated.links[2].labelPosition, 0.05);
+  assert.equal(validated.links[3].labelPosition, 0.95);
+
+  const workspace = await loadWorkspace(new Map([
+    ["workspace.json", manifestBlob(project)],
+    ["notes/start.md", textBlob("# 笔记\n")],
+    ["references/paper.pdf", pdf()],
+  ]));
+  const serialized = await serializeWorkspace(workspace);
+  const rawManifest = JSON.parse(await serialized.get("workspace.json")!.text()) as Project;
+  assert.equal(Object.hasOwn(rawManifest.links[0], "labelPosition"), false);
+  assert.equal(rawManifest.links[1].labelPosition, 0.375);
+  assert.equal(rawManifest.links[2].labelPosition, 0.05);
+  assert.equal(rawManifest.links[3].labelPosition, 0.95);
+
+  const reopened = await loadWorkspace(serialized);
+  assert.deepEqual(reopened.project, workspace.project);
+  assert.equal(Object.hasOwn(reopened.project.links[0], "labelPosition"), false);
+
+  for (const invalidPosition of [0, 0.0499, 0.9501, 1, -0.2, NaN, Infinity, -Infinity, "0.5", null, true, {}]) {
+    const bad = projectWithNotes();
+    (bad.links[0] as Record<string, unknown>).labelPosition = invalidPosition;
+    assert.throws(() => validateProject(bad), /连线标签位置必须在 0\.05 到 0\.95 之间/);
+  }
 });
